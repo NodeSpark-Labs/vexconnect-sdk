@@ -1,8 +1,8 @@
 {
   "name": "@nodespark/vexconnect",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "type": "commonjs",
-  "description": "Connect web dApps to VexWallet \u2014 core SDK + modal UI",
+  "description": "Connect web dApps to VexWallet — core SDK + modal UI",
   "main": "dist/cjs/index.js",
   "module": "dist/esm/index.js",
   "types": "dist/types/index.d.ts",
