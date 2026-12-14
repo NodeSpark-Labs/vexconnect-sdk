@@ -18,7 +18,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.cjs.json && tsc -p tsconfig.esm.json && tsc -p tsconfig.types.json",
     "dev": "tsc -p tsconfig.types.json --watch",
-    "test": "npm run build && node test_crypto.mjs && node test_resume.mjs",
+    "test": "npm run build && node test_safe.mjs && node test_crypto.mjs && node test_resume.mjs",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
@@ -34,14 +34,14 @@
     "url": "git+https://github.com/NodeSpark-Labs/vexconnect-sdk.git"
   },
   "dependencies": {
-    "@noble/curves": "^2.2.0",
-    "@noble/hashes": "^2.2.0",
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "@types/qrcode": "^1.5.6",
-    "@types/ws": "^8.18.1",
-    "typescript": "^5.7.3",
-    "ws": "^8.21.1"
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.0.2",
+    "ws": "^8.23.2"
   }
 }
