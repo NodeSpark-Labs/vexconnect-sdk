@@ -489,28 +489,59 @@ export class VexConnect {
   private async handleMsg(raw: string) {
     let wire: RelayWireMsg
     try { wire = JSON.parse(raw) } catch { return }
+    if (!wire || typeof wire !== 'object' || typeof wire.type !== 'string') return
 
     const type = wire.type
 
-    if (wire.pub && !this.sessionKey) {
-      // Fresh pairing: the wallet's ephemeral X25519 public key travels in
-      // the clear on the wallet's first message (it's not secret) - derive
-      // the shared AES key now, before anything (including that message's
-      // own payload) can be decrypted. Checked on ANY message type, not just
-      // session_approve - a wallet rejecting the pairing outright never
-      // approves, but its session_reject still needs to be decryptable, or
-      // the reject is silently dropped and the dApp hangs until timeout.
-      if (!this.keyPair) return
+    // Key to open this message with. During a fresh pairing it is derived from
+    // the wallet's ephemeral X25519 public key, which travels in the clear on
+    // the wallet's session_approve or session_reject. The derived key is only
+    // kept once that message's payload decrypts: anyone who knows the topic
+    // (the relay, or whoever saw the QR) can send a message with a random
+    // `pub`, and locking onto it would make the real wallet's answer
+    // undecryptable.
+    let key = this.sessionKey
+    let pairingKey = false
+    if (!key) {
+      if (!wire.pub || !this.keyPair) return
+      if (type !== 'session_approve' && type !== 'session_reject') return
       try {
-        this.sessionKey = deriveSessionKey(this.keyPair.secretKey, fromBase64Url(wire.pub))
+        key = deriveSessionKey(this.keyPair.secretKey, fromBase64Url(wire.pub))
+      } catch { return }
+      pairingKey = true
+    }
+
+    // A payload that does not decrypt with the session key, or is not a JSON
+    // object, did not come from the wallet: drop the message.
+    let payload: Record<string, unknown> | undefined
+    if (wire.payload) {
+      try {
+        const parsed: unknown = JSON.parse(await decryptPayload(key, wire.payload))
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+        payload = parsed as Record<string, unknown>
       } catch { return }
     }
 
-    if (!this.sessionKey) return // nothing decryptable yet
+    // The type travels in the clear and both directions share one key, so an
+    // envelope captured from one message can be resent under another type.
+    // Until protocol v2 binds the type to the ciphertext, each type accepts
+    // only the payload shape it really carries, and pairing answers count
+    // only while pairing (which also stops a replayed approve from renewing
+    // a stored session).
+    if (type === 'session_approve' || type === 'session_reject') {
+      if (!pairingKey || this.session) return
+    }
+    if (type === 'session_approve' &&
+        (typeof payload?.account !== 'string' || typeof payload?.publicKey !== 'string')) return
+    if (type === 'session_reject' &&
+        (!payload || 'account' in payload || typeof payload.reason !== 'string')) return
+    if (type === 'session_delete' && (!payload || Object.keys(payload).length !== 0)) return
 
-    const payload: Record<string, unknown> | undefined = wire.payload
-      ? JSON.parse(await decryptPayload(this.sessionKey, wire.payload))
-      : undefined
+    if (pairingKey) {
+      if (!payload) return
+      this.sessionKey ??= key
+      if (this.sessionKey !== key) return // another wallet message won the race
+    }
 
     if (type === 'session_approve') {
       const account   = payload?.account   as string | undefined
@@ -519,7 +550,7 @@ export class VexConnect {
       this.session = { sessionId: this.sid, account, publicKey }
       savePersisted({
         sid: this.sid,
-        sessionKeyB64Url: toBase64Url(this.sessionKey),
+        sessionKeyB64Url: toBase64Url(key),
         session: this.session,
         approvedAt: Date.now(),
       })
@@ -529,6 +560,9 @@ export class VexConnect {
     }
 
     else if (type === 'session_reject') {
+      // Only a reject the wallet encrypted counts; a bare one can be sent by
+      // anyone who knows the topic.
+      if (!payload) return
       const err = new Error(`VexConnect: ${payload?.reason ?? 'wallet rejected'}`)
       this.connectReject?.(err)
       this.connectResolve = this.connectReject = null
@@ -536,20 +570,34 @@ export class VexConnect {
     }
 
     else if (type === 'response') {
-      const rid = payload?.requestId as string | undefined
-      if (!rid) return
+      // A response carries exactly one of txId or error. The dApp's own
+      // request envelope (with actions) resent as a response would otherwise
+      // resolve the pending request as a success before the user has signed.
+      const rid = payload?.requestId
+      if (typeof rid !== 'string' || !payload || 'actions' in payload) return
+      const ok  = typeof payload.txId === 'string' && payload.txId.length > 0
+      const err = typeof payload.error === 'string'
+      if (ok === err) return
       const p = this.pending.get(rid)
       if (!p) return
       this.pending.delete(rid)
-      if (payload?.error) p.reject(new Error(payload.error as string))
-      else p.resolve({ txId: payload?.txId as string, blockNum: payload?.blockNum as number ?? 0 })
+      if (err) p.reject(new Error(payload.error as string))
+      else p.resolve({
+        txId: payload.txId as string,
+        blockNum: typeof payload.blockNum === 'number' ? payload.blockNum : 0,
+      })
     }
 
     else if (type === 'pong') {
+      // Wallets send pong without a payload in protocol v1, so it cannot be
+      // authenticated yet; protocol v2 will encrypt ping/pong with a nonce.
       this.pongResolve?.()
     }
 
     else if (type === 'session_delete') {
+      // Only a delete the wallet encrypted ends the session; a bare one can be
+      // sent by anyone who knows the topic.
+      if (!payload) return
       this.session = null
       clearPersisted()
       this.cleanup()
