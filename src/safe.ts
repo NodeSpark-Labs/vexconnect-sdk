@@ -16,11 +16,21 @@ export function escapeHtml(value: unknown): string {
   return String(value ?? '').replace(/[&<>"']/g, (c) => HTML_ESCAPES[c])
 }
 
-// Schemes that can run script or read local data when navigated to.
-const UNSAFE_SCHEMES = new Set(['javascript:', 'vbscript:', 'data:', 'file:', 'blob:', 'about:', 'http:'])
+// Schemes that can run script, read local data or start arbitrary Android
+// activities when navigated to.
+const UNSAFE_SCHEMES = new Set(['javascript:', 'vbscript:', 'data:', 'file:', 'blob:', 'about:', 'http:', 'intent:'])
 
+// Base for relative URLs: the document base, like the browser itself uses.
+function baseUrl(): string | undefined {
+  if (typeof document !== 'undefined' && document.baseURI) return document.baseURI
+  return typeof location !== 'undefined' ? location.href : undefined
+}
+
+// The page origin, unless it is opaque ("null"), e.g. in a sandboxed iframe
+// or a Capacitor app, where nothing can be "same-origin".
 function pageOrigin(): string | undefined {
-  return typeof location !== 'undefined' ? location.origin : undefined
+  if (typeof location === 'undefined' || !location.origin || location.origin === 'null') return undefined
+  return location.origin
 }
 
 /**
@@ -29,11 +39,22 @@ function pageOrigin(): string | undefined {
  */
 export function safeImageUrl(value: unknown): string | undefined {
   if (typeof value !== 'string' || !value.trim()) return undefined
+  const raw = value.trim()
+  let url: URL
   try {
-    const origin = pageOrigin()
-    const url = origin ? new URL(value.trim(), origin) : new URL(value.trim())
-    if (url.protocol === 'https:' || (origin !== undefined && url.origin === origin)) return url.href
-  } catch { /* invalid URL */ }
+    url = new URL(raw)
+  } catch {
+    // Not absolute: resolve against the document base.
+    try {
+      const base = baseUrl()
+      if (!base) return undefined
+      url = new URL(raw, base)
+    } catch {
+      return undefined
+    }
+  }
+  const origin = pageOrigin()
+  if (url.protocol === 'https:' || (origin !== undefined && url.origin === origin)) return url.href
   return undefined
 }
 
@@ -55,19 +76,20 @@ export function safeHttpsUrl(value: unknown): string | undefined {
 export function safeAppLink(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const link = value.trim()
-  const match = /^([a-z][a-z0-9+.-]*:)/i.exec(link)
+  // Only "scheme://..." links, e.g. vexvault:// or https://wallet.example/vc.
+  const match = /^([a-z][a-z0-9+.-]*:)\/\//i.exec(link)
   if (!match || UNSAFE_SCHEMES.has(match[1].toLowerCase())) return undefined
-  if (/[\s<>"'`]/.test(link)) return undefined
+  if (/[\s\x00-\x1f\x7f<>"'`]/.test(link)) return undefined
   return link
 }
 
-/** Accepts a CSS colour (hex, rgb/rgba/hsl/hsla or a named colour), nothing else. */
+/** Accepts a CSS colour (hex, a colour function such as rgb()/oklch()/var(), or a named colour), nothing else. */
 export function safeCssColor(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const color = value.trim()
   const ok =
     /^#[0-9a-f]{3,8}$/i.test(color) ||
-    /^(rgb|rgba|hsl|hsla)\(\s*[-0-9.%,\s/a-z]*\)$/i.test(color) ||
+    /^(rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color|color-mix|var)\(\s*[-0-9.%,\s/a-z]*\)$/i.test(color) ||
     /^[a-z]{3,20}$/i.test(color)
   return ok ? color : undefined
 }

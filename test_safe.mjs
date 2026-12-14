@@ -19,6 +19,10 @@ for (const bad of ['javascript:alert(1)', ' JavaScript:alert(1)', 'data:text/htm
   assert.strictEqual(safeAppLink(bad), undefined, `safeAppLink should reject ${String(bad)}`)
 }
 
+for (const bad of ['intent://scan/#Intent;scheme=x;end', 'vexvault:', 'tel:123', 'vexvault://a\u0000b']) {
+  assert.strictEqual(safeAppLink(bad), undefined, `safeAppLink should reject ${JSON.stringify(bad)}`)
+}
+
 // Store and image URLs
 assert.strictEqual(safeHttpsUrl('https://play.google.com/store/apps/details?id=x'), 'https://play.google.com/store/apps/details?id=x')
 assert.strictEqual(safeHttpsUrl('http://play.google.com/'), undefined)
@@ -28,10 +32,26 @@ assert.strictEqual(safeImageUrl('javascript:alert(1)'), undefined)
 assert.strictEqual(safeImageUrl('data:image/svg+xml,<svg onload=alert(1)>'), undefined)
 assert.strictEqual(safeImageUrl('http://evil.example/a.png'), undefined)
 
+// Opaque page origin (sandboxed iframe, Capacitor): absolute https icons still
+// pass, nothing counts as same-origin.
+globalThis.location = { origin: 'null', href: 'capacitor://localhost/' }
+assert.strictEqual(safeImageUrl('https://connect.nodespark.org/icons/a.png'), 'https://connect.nodespark.org/icons/a.png')
+assert.strictEqual(safeImageUrl('icons/a.png'), undefined)
+// Normal page: relative icons resolve against the document base, like the browser.
+globalThis.location = { origin: 'https://dapp.example', href: 'https://dapp.example/app/' }
+globalThis.document = { baseURI: 'https://dapp.example/app/' }
+assert.strictEqual(safeImageUrl('icons/a.png'), 'https://dapp.example/app/icons/a.png')
+assert.strictEqual(safeImageUrl('/icons/a.png'), 'https://dapp.example/icons/a.png')
+delete globalThis.document
+delete globalThis.location
+
 // CSS colour
 assert.strictEqual(safeCssColor('#14b8a6'), '#14b8a6')
 assert.strictEqual(safeCssColor('rgb(20, 184, 166)'), 'rgb(20, 184, 166)')
 assert.strictEqual(safeCssColor('teal'), 'teal')
+assert.strictEqual(safeCssColor('oklch(70% 0.1 200)'), 'oklch(70% 0.1 200)')
+assert.strictEqual(safeCssColor('var(--accent)'), 'var(--accent)')
+assert.strictEqual(safeCssColor('rgb(1,2,3);color:red'), undefined)
 assert.strictEqual(safeCssColor('red}body{display:none'), undefined)
 assert.strictEqual(safeCssColor('url(https://evil.example)'), undefined)
 
