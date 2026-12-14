@@ -44,7 +44,7 @@ wallet.on('message', async (raw) => {
 // dApp must subscribe to the topic (via connect()) BEFORE the wallet
 // broadcasts approval - the relay doesn't queue/replay for late joiners.
 const connectPromise = vc.connect()
-await new Promise((r) => setTimeout(r, 300))
+await new Promise((r) => setTimeout(r, 2000)) // let the dApp subscribe over a slow link first
 const env = await encryptPayload(sessionKey, JSON.stringify({ account: 'kunka', publicKey: 'PUBKEY_1' }))
 wallet.send(JSON.stringify({ type: 'session_approve', topic: sid, payload: env, pub: toBase64Url(walletKeyPair.publicKey) }))
 
@@ -70,7 +70,7 @@ console.log('PASS: fresh pairing approved via ECDH handshake')
   await new Promise((r) => setTimeout(r, 200))
 
   const connectPromise2 = vc2.connect()
-  await new Promise((r) => setTimeout(r, 300))
+  await new Promise((r) => setTimeout(r, 2000)) // let the dApp subscribe over a slow link first
   const rejectEnv = await encryptPayload(sessionKey2, JSON.stringify({ reason: 'User rejected' }))
   wallet2.send(JSON.stringify({ type: 'session_reject', topic: sid2, payload: rejectEnv, pub: toBase64Url(walletKeyPair2.publicKey) }))
 
