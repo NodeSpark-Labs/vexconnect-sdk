@@ -19,7 +19,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.cjs.json && tsc -p tsconfig.esm.json && tsc -p tsconfig.types.json && node -e \"require('fs').writeFileSync('dist/esm/package.json', '{\\\"type\\\":\\\"module\\\"}\\\\n')\"",
     "dev": "tsc -p tsconfig.types.json --watch",
-    "test": "npm run build && node test_safe.mjs && node test_crypto.mjs && node test_resume.mjs",
+    "test": "npm run build && node test_safe.mjs && node test_crypto.mjs && node test_session.mjs && node --localstorage-file=.test-localstorage.json test_resume.mjs",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
