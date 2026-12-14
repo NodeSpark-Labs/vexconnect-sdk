@@ -1,5 +1,6 @@
 import QRCode from 'qrcode'
 import { VexConnect, VexSession, VEXCONNECT_RELAY } from './core.js'
+import { escapeHtml, safeAppLink, safeCssColor, sanitizeWallets } from './safe.js'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -24,9 +25,10 @@ export interface WalletEntry {
 
 /** Wraps the raw pairing URI for a specific wallet's deep-link/QR target. */
 function walletOpenUrl(wallet: WalletEntry, coreUri: string): string {
-  if (!wallet.universalLink) return coreUri
-  const sep = wallet.universalLink.includes('?') ? '&' : '?'
-  return `${wallet.universalLink}${sep}uri=${encodeURIComponent(coreUri)}`
+  const link = safeAppLink(wallet.universalLink)
+  if (!link) return coreUri
+  const sep = link.includes('?') ? '&' : '?'
+  return `${link}${sep}uri=${encodeURIComponent(coreUri)}`
 }
 
 export interface VexConnectModalOptions {
@@ -60,7 +62,7 @@ const VEXCONNECT_LOGO = `data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3d
  * @example
  * ```ts
  * const session = await openVexConnectModal({
- *   relayUrl: 'wss://connect.nodespark.fun',
+ *   relayUrl: 'wss://connect.nodespark.org',
  *   dappName: 'My dApp',
  *   dappUrl: 'https://mydapp.vex',
  * })
@@ -69,7 +71,7 @@ const VEXCONNECT_LOGO = `data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3d
  */
 /**
  * Derives the HTTP(S) registry URL from the relay WebSocket URL.
- * wss://connect.nodespark.fun  →  https://connect.nodespark.fun/registry
+ * wss://connect.nodespark.org  →  https://connect.nodespark.org/registry
  * ws://localhost:8080          →  http://localhost:8080/registry
  */
 const REGISTRY_URL = VEXCONNECT_RELAY
@@ -81,8 +83,8 @@ async function fetchWallets(): Promise<WalletEntry[]> {
   try {
     const res = await fetch(REGISTRY_URL, { cache: 'no-store' })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const json = await res.json() as { wallets: WalletEntry[] }
-    return Array.isArray(json.wallets) ? json.wallets : []
+    const json = await res.json() as { wallets?: unknown }
+    return sanitizeWallets(json.wallets)
   } catch {
     return []
   }
@@ -92,7 +94,7 @@ export function openVexConnectModal(opts: VexConnectModalOptions): Promise<VexCo
   return new Promise((resolve, reject) => {
     const showModal = () => {
       if (opts.wallets !== undefined) {
-        new VexConnectModal(opts, opts.wallets, resolve, reject).mount()
+        new VexConnectModal(opts, sanitizeWallets(opts.wallets), resolve, reject).mount()
         return
       }
       const modal = new VexConnectModal(opts, null, resolve, reject)
@@ -273,7 +275,7 @@ class VexConnectModal {
 
   /** Called after registry fetch completes. Transitions loading → wallets. */
   setWallets(wallets: WalletEntry[]) {
-    this.wallets = wallets
+    this.wallets = sanitizeWallets(wallets)
     if (this.view === 'loading') {
       this.view = 'wallets'
       this.render()
@@ -307,7 +309,8 @@ class VexConnectModal {
     this.shadow.innerHTML = ''
 
     const style = document.createElement('style')
-    style.textContent = CSS + (this.opts.accentColor ? `.modal{--ac:${this.opts.accentColor}}` : '')
+    const accent = safeCssColor(this.opts.accentColor)
+    style.textContent = CSS + (accent ? `.modal{--ac:${accent}}` : '')
     this.shadow.appendChild(style)
 
     const overlay = document.createElement('div')
@@ -397,10 +400,10 @@ class VexConnectModal {
       const btn = document.createElement('button')
       btn.className = 'wi'
       btn.innerHTML = `
-        <div class="wico"><img src="${w.iconUrl}" alt="${w.name}"/></div>
+        <div class="wico"><img src="${escapeHtml(w.iconUrl)}" alt="${escapeHtml(w.name)}"/></div>
         <div class="winfo">
-          <div class="wn">${w.name}</div>
-          <div class="wd">${w.description ?? ''}</div>
+          <div class="wn">${escapeHtml(w.name)}</div>
+          <div class="wd">${escapeHtml(w.description)}</div>
         </div>`
       btn.addEventListener('click', () => {
         this.selected = w
@@ -454,7 +457,7 @@ class VexConnectModal {
     qrBox.id = 'vc-qr'
     p.appendChild(qrBox)
 
-    p.insertAdjacentHTML('beforeend', `<p class="hint">Scan with ${this.selected?.name ?? 'your wallet'}</p>`)
+    p.insertAdjacentHTML('beforeend', `<p class="hint">Scan with ${escapeHtml(this.selected?.name ?? 'your wallet')}</p>`)
 
     const w = this.selected
     if (w) {
@@ -469,7 +472,7 @@ class VexConnectModal {
 
       // Download section
       if (w.playStoreUrl || w.appStoreUrl) {
-        p.insertAdjacentHTML('beforeend', `<div class="qdiv"><span>Don't have ${w.name}?</span></div>`)
+        p.insertAdjacentHTML('beforeend', `<div class="qdiv"><span>Don't have ${escapeHtml(w.name)}?</span></div>`)
 
         const storeRow = document.createElement('div')
         storeRow.style.cssText = 'display:flex;gap:10px;justify-content:center'
@@ -521,7 +524,7 @@ class VexConnectModal {
       const logo = document.createElement('div')
       logo.className = 'qrlogo'
       if (this.selected?.iconUrl) {
-        logo.innerHTML = `<img src="${this.selected.iconUrl}" alt="${this.selected.name}"/>`
+        logo.innerHTML = `<img src="${escapeHtml(this.selected.iconUrl)}" alt="${escapeHtml(this.selected.name)}"/>`
       }
       el.appendChild(logo)
     } catch { el.textContent = uri }
@@ -552,8 +555,8 @@ class VexConnectModal {
     p.innerHTML = `
       <div class="spin"></div>
       <div class="ct">Waiting for approval</div>
-      ${this.selected ? `<div class="cwn">${this.selected.name}</div>` : ''}
-      <div class="cs">Open ${this.selected?.name ?? 'your wallet'} and approve the connection request.</div>`
+      ${this.selected ? `<div class="cwn">${escapeHtml(this.selected.name)}</div>` : ''}
+      <div class="cs">Open ${escapeHtml(this.selected?.name ?? 'your wallet')} and approve the connection request.</div>`
 
     if (this.selected?.deepLinkScheme) {
       const wallet = this.selected
@@ -611,8 +614,8 @@ class VexConnectModal {
         </svg>
       </div>
       <div class="ct">Wallet Connected</div>
-      <div class="ca">${this.session?.account ?? ''}</div>
-      ${pubKey ? `<div class="ck">${pubKeyTrunc}</div>` : ''}
+      <div class="ca">${escapeHtml(this.session?.account)}</div>
+      ${pubKey ? `<div class="ck">${escapeHtml(pubKeyTrunc)}</div>` : ''}
       <div class="auto-close">Closing automatically…</div>`
     return p
   }
@@ -628,7 +631,7 @@ class VexConnectModal {
         </svg>
       </div>
       <div class="et">Connection Failed</div>
-      <div class="em">${this.errMsg}</div>`
+      <div class="em">${escapeHtml(this.errMsg)}</div>`
     const r = document.createElement('button')
     r.className = 'rbtn'; r.textContent = 'Try Again'
     r.addEventListener('click', () => {
