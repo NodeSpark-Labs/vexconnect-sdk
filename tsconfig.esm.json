@@ -1,1 +1,1 @@
-{ "extends": "./tsconfig.base.json", "compilerOptions": { "module": "ESNext", "outDir": "dist/esm", "declaration": false } }
+{ "extends": "./tsconfig.base.json", "compilerOptions": { "module": "ESNext", "moduleResolution": "Bundler", "outDir": "dist/esm", "declaration": false } }

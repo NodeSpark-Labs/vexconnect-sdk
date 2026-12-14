@@ -19,7 +19,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: 26
           registry-url: https://registry.npmjs.org
 
       # Trusted publishing needs npm 11.5.1 or newer.
@@ -35,6 +35,7 @@ jobs:
 
       - run: npm ci
       - run: npm run build
+      - run: node test_safe.mjs
       - run: node test_crypto.mjs
 
       - run: npm publish --provenance --access public

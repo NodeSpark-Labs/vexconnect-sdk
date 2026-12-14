@@ -1,1 +1,1 @@
-{ "extends": "./tsconfig.base.json", "compilerOptions": { "module": "CommonJS", "outDir": "dist/types", "declaration": true, "emitDeclarationOnly": true } }
+{ "extends": "./tsconfig.base.json", "compilerOptions": { "module": "NodeNext", "moduleResolution": "NodeNext", "outDir": "dist/types", "declaration": true, "emitDeclarationOnly": true } }

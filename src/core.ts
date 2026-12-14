@@ -1,3 +1,4 @@
+import { safeAppLink } from './safe.js'
 import {
   decryptPayload, encryptPayload, fromBase64Url, toBase64Url,
   generateX25519KeyPair, deriveSessionKey, type Envelope, type X25519KeyPair,
@@ -282,6 +283,8 @@ export class VexConnect {
   /** Called by the modal after pairing to store which wallet was selected.
    * Persisted so deep link still works after a page-reload resume. */
   setWalletInfo(deepLink: string | null, name: string | null) {
+    // Only https or app-scheme links: this value is later used for navigation.
+    deepLink = safeAppLink(deepLink) ?? null
     this.walletDeepLink = deepLink
     this.walletName     = name
     const p = loadPersisted()
