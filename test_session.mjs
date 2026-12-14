@@ -73,6 +73,21 @@ const msg = (o) => JSON.stringify(o)
   await vc.handleMsg(msg({ topic: sid }))
   assert.ok(vc.currentSession)
 
+  // Relabelling the wallet's real approve envelope must not end or reject the
+  // session, and replaying it must not renew the stored session.
+  const approvedAt = JSON.parse(store.get('vexconnect:session')).approvedAt
+  await new Promise((r) => setTimeout(r, 5))
+  await vc.handleMsg(msg({ type: 'session_delete', topic: sid, payload: env }))
+  await vc.handleMsg(msg({ type: 'session_reject', topic: sid, payload: env, pub: w.pub }))
+  await vc.handleMsg(msg({ type: 'session_approve', topic: sid, payload: env, pub: w.pub }))
+  await vc.handleMsg(msg({ type: 'session_approve', topic: sid, payload: env }))
+  assert.ok(vc.currentSession, 'a relabelled approve envelope must not end the session')
+  assert.equal(state.disconnected, 0)
+  assert.equal(JSON.parse(store.get('vexconnect:session')).approvedAt, approvedAt, 'a replayed approve must not renew the session')
+  // A delete must carry exactly {}.
+  await vc.handleMsg(msg({ type: 'session_delete', topic: sid, payload: await encryptPayload(w.key, '{"x":1}') }))
+  assert.ok(vc.currentSession)
+
   // A second pub after pairing cannot replace the key.
   const other = wallet(dappPub)
   const otherEnv = await encryptPayload(other.key, JSON.stringify({ account: 'mallory', publicKey: 'PUB_K1_y' }))
@@ -92,6 +107,13 @@ const msg = (o) => JSON.stringify(o)
   assert.equal(state.rejected, null, 'bare session_reject must be ignored')
 
   const w = wallet(dappPub)
+  // The wallet's approve envelope relabelled as a reject (a relay holding it
+  // back) must not abort the pairing.
+  const approveEnv = await encryptPayload(w.key, JSON.stringify({ approved: true, account: 'alice', publicKey: 'PUB_K1_x' }))
+  await vc.handleMsg(msg({ type: 'session_reject', topic: sid, payload: approveEnv, pub: w.pub }))
+  assert.equal(state.rejected, null, 'a relabelled approve must not reject the pairing')
+  assert.equal(vc.sessionKey, null, 'a relabelled approve must not lock the key')
+
   const env = await encryptPayload(w.key, JSON.stringify({ reason: 'User rejected' }))
   await vc.handleMsg(msg({ type: 'session_reject', topic: sid, payload: env, pub: w.pub }))
   assert.match(String(state.rejected?.message), /User rejected/)

@@ -522,6 +522,21 @@ export class VexConnect {
       } catch { return }
     }
 
+    // The type travels in the clear and both directions share one key, so an
+    // envelope captured from one message can be resent under another type.
+    // Until protocol v2 binds the type to the ciphertext, each type accepts
+    // only the payload shape it really carries, and pairing answers count
+    // only while pairing (which also stops a replayed approve from renewing
+    // a stored session).
+    if (type === 'session_approve' || type === 'session_reject') {
+      if (!pairingKey || this.session) return
+    }
+    if (type === 'session_approve' &&
+        (typeof payload?.account !== 'string' || typeof payload?.publicKey !== 'string')) return
+    if (type === 'session_reject' &&
+        (!payload || 'account' in payload || typeof payload.reason !== 'string')) return
+    if (type === 'session_delete' && (!payload || Object.keys(payload).length !== 0)) return
+
     if (pairingKey) {
       if (!payload) return
       this.sessionKey ??= key
