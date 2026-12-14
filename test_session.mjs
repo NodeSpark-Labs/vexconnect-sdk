@@ -88,6 +88,24 @@ const msg = (o) => JSON.stringify(o)
   await vc.handleMsg(msg({ type: 'session_delete', topic: sid, payload: await encryptPayload(w.key, '{"x":1}') }))
   assert.ok(vc.currentSession)
 
+  // The dApp's own request envelope reflected as a response must not resolve
+  // the pending transaction; only the wallet's real response does.
+  {
+    const results = []
+    vc.pending.set('req-1', { resolve: (r) => results.push(['ok', r]), reject: (e) => results.push(['err', e.message]) })
+    const reqEnv = await encryptPayload(w.key, JSON.stringify({ requestId: 'req-1', actions: [{ account: 'vex.token', name: 'transfer' }] }))
+    await vc.handleMsg(msg({ type: 'response', topic: sid, payload: reqEnv }))
+    await vc.handleMsg(msg({ type: 'response', topic: sid, payload: await encryptPayload(w.key, '{"requestId":"req-1"}') }))
+    await vc.handleMsg(msg({ type: 'response', topic: sid, payload: await encryptPayload(w.key, '{"requestId":"req-1","txId":"","blockNum":1}') }))
+    await vc.handleMsg(msg({ type: 'response', topic: sid, payload: await encryptPayload(w.key, '{"requestId":"req-1","txId":"t","error":"e"}') }))
+    assert.equal(results.length, 0, 'malformed or reflected responses must not settle the request')
+    await vc.handleMsg(msg({ type: 'response', topic: sid, payload: await encryptPayload(w.key, '{"requestId":"req-1","txId":"abc","blockNum":42}') }))
+    assert.deepEqual(results, [['ok', { txId: 'abc', blockNum: 42 }]])
+    vc.pending.set('req-2', { resolve: (r) => results.push(['ok', r]), reject: (e) => results.push(['err', e.message]) })
+    await vc.handleMsg(msg({ type: 'response', topic: sid, payload: await encryptPayload(w.key, '{"requestId":"req-2","error":"User rejected"}') }))
+    assert.deepEqual(results[1], ['err', 'User rejected'])
+  }
+
   // A second pub after pairing cannot replace the key.
   const other = wallet(dappPub)
   const otherEnv = await encryptPayload(other.key, JSON.stringify({ account: 'mallory', publicKey: 'PUB_K1_y' }))

@@ -570,13 +570,22 @@ export class VexConnect {
     }
 
     else if (type === 'response') {
-      const rid = payload?.requestId as string | undefined
-      if (!rid) return
+      // A response carries exactly one of txId or error. The dApp's own
+      // request envelope (with actions) resent as a response would otherwise
+      // resolve the pending request as a success before the user has signed.
+      const rid = payload?.requestId
+      if (typeof rid !== 'string' || !payload || 'actions' in payload) return
+      const ok  = typeof payload.txId === 'string' && payload.txId.length > 0
+      const err = typeof payload.error === 'string'
+      if (ok === err) return
       const p = this.pending.get(rid)
       if (!p) return
       this.pending.delete(rid)
-      if (payload?.error) p.reject(new Error(payload.error as string))
-      else p.resolve({ txId: payload?.txId as string, blockNum: payload?.blockNum as number ?? 0 })
+      if (err) p.reject(new Error(payload.error as string))
+      else p.resolve({
+        txId: payload.txId as string,
+        blockNum: typeof payload.blockNum === 'number' ? payload.blockNum : 0,
+      })
     }
 
     else if (type === 'pong') {
