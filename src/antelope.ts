@@ -139,7 +139,11 @@ export interface ApproveProof {
 /** The exact bytes a v2 wallet signs (as sha256) when approving a pairing.
  * Every implementation must build this string byte-for-byte the same way. */
 export function approveMessage(p: ApproveProof): string {
-  return ['vexconnect-approve-v2', p.sid, p.dappPub, p.walletPub, p.chainId, p.account, p.permission, String(p.ts)].join('|')
+  const fields = [p.sid, p.dappPub, p.walletPub, p.chainId, p.account, p.permission, String(p.ts)]
+  // A separator inside a field would let a signature made for one set of
+  // fields verify for another.
+  if (fields.some(f => f.includes('|'))) throw new Error('VexConnect: approval field contains "|"')
+  return ['vexconnect-approve-v2', ...fields].join('|')
 }
 
 export function approveDigest(p: ApproveProof): Uint8Array {
@@ -154,19 +158,29 @@ export type AccountKeyVerifier = (account: string, permission: string, publicKey
  * (`/v1/chain/get_account`) and accepts the key only if, by itself, it meets
  * the permission's threshold.
  */
-export function rpcAccountKeyVerifier(rpcUrl: string, fetchImpl: typeof fetch = fetch): AccountKeyVerifier {
+export function rpcAccountKeyVerifier(rpcUrl: string, fetchImpl: typeof fetch = fetch, timeoutMs = 10_000): AccountKeyVerifier {
   const base = rpcUrl.replace(/\/+$/, '')
   return async (account, permission, publicKey) => {
-    const res = await fetchImpl(`${base}/v1/chain/get_account`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ account_name: account }),
-    })
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null
+    let res: Response
+    try {
+      res = await fetchImpl(`${base}/v1/chain/get_account`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account_name: account }),
+        signal: ctrl?.signal,
+      })
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
     if (!res.ok) return false
     const acc = await res.json() as {
       account_name?: string
       permissions?: { perm_name: string; required_auth: { threshold: number; keys: { key: string; weight: number }[] } }[]
     }
+    // Security: both exact matches below are load-bearing. The signed approval
+    // names one account and one permission; the key must be on exactly those.
     if (acc.account_name !== account) return false
     const perm = acc.permissions?.find(p => p.perm_name === permission)
     if (!perm) return false

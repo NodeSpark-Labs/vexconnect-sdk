@@ -127,7 +127,7 @@ function wallet(d) {
   await d.vc.handleMsg(await imp.approve({ priv: secp256k1.utils.randomSecretKey() }))
   assert.equal(d.state.approved, null, 'impersonator must not pair')
   assert.equal(d.vc.sessionKey, null)
-  assert.equal(d.state.errors.length, 1)
+  assert.equal(d.state.errors.length, 0, 'forged approvals are dropped silently (no attacker text in the UI)')
   const real = wallet(d)
   await d.vc.handleMsg(await real.approve())
   assert.equal(d.state.approved?.account, 'alice', 'real wallet still pairs afterwards')
@@ -321,6 +321,72 @@ async function paired(extra) {
   assert.equal(verifyDigest(digest, sig, accountPub), true)
   assert.equal(verifyDigest(digest.map((x, i) => (i === 0 ? x ^ 1 : x)), sig, accountPub), false)
   console.log('PASS: SIG_K1 verification')
+}
+
+
+// 14. Field separator cannot be smuggled into the signed approval.
+{
+  assert.throws(() => approveDigest({ sid: 's', dappPub: 'a', walletPub: 'b', chainId: 'c', account: 'alice', permission: 'x|y', ts: 1 }), /\|/)
+  const d = dapp()
+  const w = wallet(d)
+  // A wallet that signs whatever names it is given still cannot pass names with '|'.
+  const good = JSON.parse(await w.approve())
+  const inner = JSON.parse(await decryptPayload(w.keys.w2d, good.payload, aadV2('session_approve', d.sid)))
+  for (const bad of [{ account: 'al|ice' }, { permission: 'active|owner' }, { account: 'ALICE' }, { account: '' }]) {
+    await d.vc.handleMsg(msg({ ...good, payload: await w.seal('session_approve', { ...inner, ...bad, seq: undefined }) }))
+  }
+  await d.vc.handleMsg(msg({ ...good, pub: good.pub + 'A' }))
+  assert.equal(d.state.approved, null)
+  console.log('PASS: names with separators or invalid characters are refused before signature check')
+}
+
+// 15. An approval verified after the pairing was closed does not create a session.
+{
+  const d = dapp({ verifyAccountKey: async (...a) => { await new Promise(r => setTimeout(r, 50)); return verifier(...a) } })
+  const w = wallet(d)
+  const p = d.vc.handleMsg(await w.approve())
+  d.vc.cleanup()
+  await p
+  assert.equal(d.state.approved, null)
+  assert.equal(d.vc.session, null)
+  assert.equal(store.get('vexconnect:session'), undefined)
+  console.log('PASS: approval whose on-chain check ends after the pairing closed is discarded')
+}
+
+// 16. With a verifier, a v1 approval waits briefly and loses to a signed v2 approval.
+{
+  const d = dapp()
+  const kp = generateX25519KeyPair()
+  const key = deriveSessionKey(kp.secretKey, fromBase64Url(d.dappPubB64))
+  const v1 = d.vc.handleMsg(msg({ type: 'session_approve', topic: d.sid, pub: toBase64Url(kp.publicKey),
+    payload: await encryptPayload(key, JSON.stringify({ account: 'mallory', publicKey: accountPub })) }))
+  await d.vc.handleMsg(await wallet(d).approve())
+  await v1
+  assert.equal(d.state.approved?.protocol, 2)
+  assert.equal(d.state.approved?.account, 'alice')
+
+  const d2 = dapp()
+  const kp2 = generateX25519KeyPair()
+  const key2 = deriveSessionKey(kp2.secretKey, fromBase64Url(d2.dappPubB64))
+  const t0 = Date.now()
+  await d2.vc.handleMsg(msg({ type: 'session_approve', topic: d2.sid, pub: toBase64Url(kp2.publicKey),
+    payload: await encryptPayload(key2, JSON.stringify({ account: 'bob', publicKey: accountPub })) }))
+  assert.ok(Date.now() - t0 >= 2900, 'v1 held for the grace period')
+  assert.equal(d2.state.approved?.protocol, 1, 'a legacy wallet still pairs when no v2 answer arrives')
+  console.log('PASS: v1 approval is held for a grace period and loses to a signed v2 approval')
+}
+
+// 17. requireV2 does not resume a stored v2 session that was never account-verified.
+{
+  store.clear()
+  const vc = new VexConnect({ dappName: 'T', dappUrl: 'https://d' })
+  const uri = new URL(vc.getUri().replace('vexconnect://', 'https://'))
+  vc.connectResolve = () => {}
+  vc.ws = { readyState: 1, send() {}, close() {} }
+  await vc.handleMsg(await wallet({ vc, sid: uri.searchParams.get('sid'), dappPubB64: uri.searchParams.get('pub'), chain: uri.searchParams.get('chain') }).approve())
+  assert.equal(JSON.parse(store.get('vexconnect:session')).session.accountVerified, false)
+  assert.equal(VexConnect.tryResume({ dappName: 'T', dappUrl: 'https://d', requireV2: true, verifyAccountKey: verifier }), null)
+  console.log('PASS: requireV2 discards stored v2 sessions without a verified account')
 }
 
 console.log('test_v2: all checks passed')
