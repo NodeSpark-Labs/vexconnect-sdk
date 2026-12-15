@@ -666,7 +666,7 @@ export class VexConnect {
       if (this.opts.requireV2 || this.v2ApproveSeen) {
         if (this.opts.requireV2 && !this.v2ApproveSeen && !this.legacyWalletSeen && wire.type === 'session_approve') {
           this.legacyWalletSeen = true
-          this.legacyWalletHandlers.forEach(fn => { try { fn() } catch { /* a dApp handler must not break pairing */ } })
+          this.legacyWalletHandlers.forEach(fn => { try { fn() } catch (e) { console.error('VexConnect: legacyWallet handler failed', e) } })
         }
         return
       }

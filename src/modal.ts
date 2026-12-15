@@ -134,47 +134,49 @@ const BG_LIGHT = '#FFFFFF'
 
 // ─── Color helpers (accent-aware ink and focus ring) ─────────────────────────
 
-/** Parses `#rrggbb` or `rgb(a)(r, g, b...)` into [r, g, b] (0-255). */
-function parseRgb(v: string): [number, number, number] | null {
-  const hex = /^#([0-9a-f]{6})$/i.exec(v)
-  if (hex) {
-    const n = parseInt(hex[1], 16)
-    return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
-  }
-  const rgb = /^rgba?\((\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?)/i.exec(v)
-  return rgb ? [Math.round(Number(rgb[1])), Math.round(Number(rgb[2])), Math.round(Number(rgb[3]))] : null
-}
-
 /**
- * Resolves a CSS color to [r, g, b], or null when it cannot be measured
- * (unknown syntax, or a color space this code does not convert). `var()` is
- * resolved against the page through a probe element.
+ * Measures a CSS color as opaque sRGB [r, g, b] (0-255), or null when it cannot
+ * be measured: rejected by the browser, an unresolved `var()`, or not opaque.
+ * The color is painted onto a 1x1 canvas, so any syntax the browser supports
+ * (hex, rgb, hsl, oklch, display-p3) is measured.
  */
 function toRgb(color: string): [number, number, number] | null {
   try {
     let value = color
     if (/var\(/i.test(value)) {
-      const probe = document.createElement('span')
-      probe.style.color = value
-      probe.style.display = 'none'
-      document.body.appendChild(probe)
-      value = getComputedStyle(probe).color
-      probe.remove()
-      const direct = parseRgb(value)
-      if (direct) return direct
+      // An undefined variable falls back to the inherited color: probe under
+      // two different parent colors and reject the value if the result follows.
+      const probe = (parentColor: string) => {
+        const parent = document.createElement('div')
+        parent.style.cssText = `display:none;color:${parentColor}`
+        const child = document.createElement('span')
+        child.style.color = value
+        parent.appendChild(child)
+        document.body.appendChild(parent)
+        const c = getComputedStyle(child).color
+        parent.remove()
+        return c
+      }
+      const a = probe('rgb(1, 2, 3)'), b = probe('rgb(4, 5, 6)')
+      if (a !== b) return null
+      value = a
     }
-    const ctx = document.createElement('canvas').getContext('2d')
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 1
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
     if (!ctx) return null
     // Two sentinels: a color the canvas rejects leaves the previous value.
     ctx.fillStyle = '#000000'
     ctx.fillStyle = value
-    const a = String(ctx.fillStyle)
+    const first = String(ctx.fillStyle)
     ctx.fillStyle = '#ffffff'
     ctx.fillStyle = value
-    const b = String(ctx.fillStyle)
-    if (a !== b) return null
-    const v = a
-    return parseRgb(v)
+    if (String(ctx.fillStyle) !== first) return null
+    ctx.clearRect(0, 0, 1, 1)
+    ctx.fillRect(0, 0, 1, 1)
+    const [r, g, b, alpha] = ctx.getImageData(0, 0, 1, 1).data
+    if (alpha !== 255) return null
+    return [r, g, b]
   } catch {
     return null
   }
@@ -395,7 +397,7 @@ class VexConnectModal {
   private errMsg = ''
   private legacyWallet = false
   private connectStarted = false
-  private autoOpened = false
+  private autoOpenedFor: string | null = null
   private mounted = false
   private session: VexSession | null = null
   private dark: boolean
@@ -447,7 +449,7 @@ class VexConnectModal {
       this.announce(`${this.walletName()} needs an update before it can connect.`)
     })
     this.connectStarted = false
-    this.autoOpened = false
+    this.autoOpenedFor = null
     this.legacyWallet = false
     return vc
   }
@@ -821,7 +823,7 @@ class VexConnectModal {
         setTimeout(() => { this.unmount(); this.resolve({ session: s, bridge: vc }) }, 1500)
       })
       .catch((e: Error) => {
-        if (this.vc !== vc) return
+        if (this.vc !== vc || !this.mounted) return
         if (!e.message.includes('User closed')) this.showErr(e.message)
       })
   }
@@ -874,8 +876,8 @@ class VexConnectModal {
       p.appendChild(openBtn)
 
       // On a phone, open the wallet right away.
-      if (!this.autoOpened && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
-        this.autoOpened = true
+      if (this.autoOpenedFor !== wallet.id && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+        this.autoOpenedFor = wallet.id
         requestAnimationFrame(tryOpen)
       }
     }
