@@ -1,5 +1,5 @@
 import QRCode from 'qrcode'
-import { VexConnect, VexSession, VEXCONNECT_RELAY } from './core.js'
+import { VexConnect, VexSession, VEXCONNECT_RELAY, type VexConnectOptions } from './core.js'
 import { escapeHtml, safeAppLink, safeCssColor, sanitizeWallets } from './safe.js'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -43,6 +43,11 @@ export interface VexConnectModalOptions {
   theme?: 'light' | 'dark' | 'auto'
   accentColor?: string
   connectTimeoutMs?: number
+  /** Protocol v2 settings, passed to VexConnect (see VexConnectOptions). */
+  chainId?: string
+  requireV2?: boolean
+  rpcUrl?: string
+  verifyAccountKey?: VexConnectOptions['verifyAccountKey']
 }
 
 export interface VexConnectResult {
@@ -261,6 +266,10 @@ class VexConnectModal {
       dappUrl: this.opts.dappUrl,
       dappIcon: this.opts.dappIcon,
       connectTimeoutMs: this.opts.connectTimeoutMs,
+      chainId: this.opts.chainId,
+      requireV2: this.opts.requireV2,
+      rpcUrl: this.opts.rpcUrl,
+      verifyAccountKey: this.opts.verifyAccountKey,
     })
     vc.on('disconnect', () => { if (this.session) this.unmount() })
     vc.on('error', (e) => this.showErr(e.message))

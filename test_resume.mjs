@@ -115,7 +115,7 @@ const deadKey = crypto.getRandomValues(new Uint8Array(32))
 store.set('vexconnect:session', JSON.stringify({
   sid: crypto.randomUUID(),
   sessionKeyB64Url: toBase64Url(deadKey),
-  session: { sessionId: 'x', account: 'ghost', publicKey: 'y' },
+  session: { sessionId: 'x', account: 'ghost', publicKey: 'y', protocol: 1, accountVerified: false },
   approvedAt: Date.now(),
 }))
 const deadResume = VexConnect.tryResume({ dappName: 'Test dApp', dappUrl: 'https://test.local' })
@@ -129,7 +129,7 @@ console.log('PASS: stale session resume fails cleanly and clears storage')
 store.set('vexconnect:session', JSON.stringify({
   sid: crypto.randomUUID(),
   sessionKeyB64Url: toBase64Url(deadKey),
-  session: { sessionId: 'x', account: 'ghost', publicKey: 'y' },
+  session: { sessionId: 'x', account: 'ghost', publicKey: 'y', protocol: 1, accountVerified: false },
   approvedAt: Date.now() - 8 * 24 * 60 * 60 * 1000, // 8 days ago, TTL is 7
 }))
 const expiredResume = VexConnect.tryResume({ dappName: 'Test dApp', dappUrl: 'https://test.local' })
