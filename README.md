@@ -70,8 +70,20 @@ const { session, bridge } = await openVexConnectModal({
   theme:            'dark',              // 'light' | 'dark' | 'auto' (default: 'auto')
   accentColor:      '#f59e0b',           // optional — override accent color
   connectTimeoutMs: 300_000,             // optional — pairing timeout (default: 5 min)
+  rpcUrl:           'https://api.example', // optional — chain API used to verify the connected account (protocol v2)
+  requireV2:        false,               // optional — accept only wallets that prove the account (needs rpcUrl or verifyAccountKey)
 })
 ```
+
+#### Account verification (protocol v2, since 1.1.0)
+
+Wallets on VexConnect protocol v2 sign the pairing with a key of the account they connect. With `rpcUrl` (or your own `verifyAccountKey(account, permission, publicKey)`), the SDK checks that this key belongs to the account on chain, and the session gets `accountVerified: true`.
+
+- `chainId` — chain the wallet must sign for. Default: Vexanium mainnet.
+- `requireV2` — when `true`, wallets that only speak protocol v1 cannot connect. Keep it `false` until the wallets your users run have updated.
+- While `requireV2` is `false`, a v1 approval can still connect (with `accountVerified: false`); the short wait the SDK applies to v1 approvals when an account check is configured is not a protection. Rely only on `requireV2: true` or on `accountVerified === true`.
+- Check `session.permission` too if your dApp needs a specific permission (for example only `active`).
+- Treat `account`/`publicKey` as a claim unless `accountVerified` is `true`. Even then, ask for a signed challenge before using the account for login.
 
 #### `VexConnectResult`
 
@@ -87,6 +99,9 @@ const { session, bridge } = await openVexConnectModal({
 | `sessionId` | `string` | Unique session identifier |
 | `account` | `string` | Connected Vexanium account name |
 | `publicKey` | `string` | Wallet's active public key |
+| `permission` | `string?` | Permission the wallet signed with (protocol v2) |
+| `protocol` | `1 \| 2` | Protocol the wallet answered with |
+| `accountVerified` | `boolean` | `true` only when a v2 approval was checked against the account's on-chain keys |
 
 ---
 
@@ -284,9 +299,10 @@ async function connect() {
 
 1. **Pairing** — The SDK connects to the VexConnect relay and generates a unique session URI. The modal shows a QR code and deep link.
 2. **Handshake** — When the wallet scans or taps the link, both sides perform an X25519 ECDH key exchange over the relay. The derived session key never leaves the devices.
-3. **Encryption** — All subsequent messages (transaction requests, approvals) are AES-GCM encrypted end-to-end.
-4. **Persistence** — The session is stored in `localStorage` with a 7-day TTL. Page reloads resume silently without re-pairing.
-5. **Reconnect** — If the WebSocket drops, the SDK reconnects with exponential backoff (1s → 2s → 4s → 8s → 16s).
+3. **Encryption** — All subsequent messages (transaction requests, approvals) are AES-GCM encrypted end-to-end. Protocol v2 uses a separate key per direction, binds each message to its type and session, and numbers messages so old ones cannot be resent.
+4. **Account proof (v2)** — The wallet signs the pairing with a key of the connected account; the SDK verifies the signature and, with `rpcUrl`, the key on chain.
+5. **Persistence** — The session is stored in `localStorage` with a 7-day TTL. Page reloads resume silently without re-pairing.
+6. **Reconnect** — If the WebSocket drops, the SDK reconnects with exponential backoff (1s → 2s → 4s → 8s → 16s).
 
 ---
 

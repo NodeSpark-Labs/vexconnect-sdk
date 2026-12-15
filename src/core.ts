@@ -1,8 +1,13 @@
 import { safeAppLink } from './safe.js'
 import {
   decryptPayload, encryptPayload, fromBase64Url, toBase64Url,
-  generateX25519KeyPair, deriveSessionKey, type Envelope, type X25519KeyPair,
+  generateX25519KeyPair, deriveSessionKey, deriveMasterKeyV2, directionalKeysV2, aadV2,
+  type DirectionalKeys, type Envelope, type X25519KeyPair,
 } from './crypto.js'
+import {
+  APPROVE_MAX_SKEW_SEC, VEXANIUM_CHAIN_ID, approveDigest, rpcAccountKeyVerifier, verifyDigest,
+  type AccountKeyVerifier,
+} from './antelope.js'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -35,6 +40,19 @@ const RECONNECT_BASE_DELAY_MS = 1_000
 const RECONNECT_MAX_DELAY_MS  = 16_000
 const RECONNECT_MAX_ATTEMPTS  = 5
 
+/** With an account check configured, a v1 approval is held this long so a
+ * signed v2 approval from the real wallet can arrive and take precedence. */
+const V1_GRACE_MS = 3_000
+
+/** Max on-chain checks of v2 approvals running at once during one pairing;
+ * further approvals wait in line (up to MAX_VERIFY_QUEUE) instead of being dropped. */
+const MAX_PARALLEL_VERIFY = 4
+const MAX_VERIFY_QUEUE = 64
+
+/** Antelope account/permission name, and a base64url X25519 public key. */
+const NAME_RE = /^[a-z1-5.]{1,13}$/
+const X25519_PUB_RE = /^[A-Za-z0-9_-]{43}$/
+
 // ─── Session persistence ───────────────────────────────────────────────────────
 // Mirrors WalletConnect's pairing persistence: save the topic/key/session so a
 // page reload can resume without re-scanning a QR, as long as the wallet is
@@ -54,6 +72,12 @@ interface PersistedSession {
   approvedAt: number
   walletDeepLink?: string
   walletName?: string
+  /** Absent in sessions stored by SDK versions before 1.1.0 (= protocol 1). */
+  protocol?: 1 | 2
+  /** v2 only: highest message sequence number accepted from the wallet. */
+  lastRecvSeq?: number
+  /** v2 only: last sequence number sent to the wallet. */
+  lastSendSeq?: number
 }
 
 function loadPersisted(): PersistedSession | null {
@@ -88,12 +112,34 @@ export interface VexConnectOptions {
   dappIcon?: string
   /** Session connect timeout ms. Default: 300 000 */
   connectTimeoutMs?: number
+  /** Chain the wallet must sign its approval for (protocol v2). Default: Vexanium mainnet. */
+  chainId?: string
+  /**
+   * Accept only wallets that speak protocol v2 (signed approval proving the
+   * account). Default false while wallets update; requires `rpcUrl` or
+   * `verifyAccountKey`.
+   */
+  requireV2?: boolean
+  /** Chain API node used by the default on-chain account check of a v2 approval. */
+  rpcUrl?: string
+  /** Custom on-chain check that `publicKey` alone satisfies `account@permission`. Overrides `rpcUrl`. */
+  verifyAccountKey?: AccountKeyVerifier
 }
 
 export interface VexSession {
   sessionId: string
   account: string
   publicKey: string
+  /** Permission the wallet signed with (protocol v2). */
+  permission?: string
+  /** Protocol the wallet answered with. 1 = legacy wallet, account not proven. */
+  protocol?: 1 | 2
+  /**
+   * True only for a v2 session whose signed approval was checked against the
+   * account's on-chain keys. When false, `account`/`publicKey` are the
+   * wallet's claim: do not use them for login or authorization.
+   */
+  accountVerified?: boolean
 }
 
 export interface AntelopeAction {
@@ -131,19 +177,58 @@ interface RelayWireMsg {
   topic?: string
   payload?: Envelope
   pub?: string
+  /** 2 on every protocol v2 message; absent in v1. */
+  v?: number
+}
+
+interface ResolvedOptions {
+  dappName: string
+  dappUrl: string
+  dappIcon: string
+  connectTimeoutMs: number
+  chainId: string
+  requireV2: boolean
+}
+
+interface ResumeState {
+  sid: string
+  sessionKey: Uint8Array
+  session: VexSession
+  protocol?: 1 | 2
+  lastRecvSeq?: number
+  lastSendSeq?: number
 }
 
 // ─── VexConnect core class ────────────────────────────────────────────────────
 
 export class VexConnect {
   private readonly sid: string
-  private readonly opts: Required<VexConnectOptions>
+  private readonly opts: ResolvedOptions
+  private readonly verifyAccountKey: AccountKeyVerifier | null
   /** Own X25519 keypair — only generated for a fresh pairing. Resume skips
    * ECDH entirely and reuses the already-derived session key. */
   private readonly keyPair: X25519KeyPair | null
   /** AES-256 key. Null until the ECDH handshake completes (fresh pairing);
    * pre-populated immediately when constructed via tryResume(). */
   private sessionKey: Uint8Array | null
+  /** Protocol of the established session (1 until a v2 approval is accepted). */
+  private protocol: 1 | 2 = 1
+  /** v2 only: per-direction keys derived from the master session key. */
+  private keysV2: DirectionalKeys | null = null
+  private lastRecvSeq = 0
+  private lastSendSeq = 0
+  /** v2 only: nonce of the ping a pong must answer. */
+  private pingNonce: string | null = null
+  /** Incoming messages are handled one at a time, in arrival order. */
+  private msgQueue: Promise<unknown> = Promise.resolve()
+  /** Set once the pairing ended (approved elsewhere, timed out, cleaned up). */
+  private pairingClosed = false
+  /** A v2 approval with a valid signature arrived during this pairing. */
+  private v2ApproveSeen = false
+  private verifying = 0
+  private verifyWaiters: Array<() => void> = []
+  /** A v2 approval with a valid signature failed the on-chain account check. */
+  private verifyFailed = false
   /** Set only when constructed via tryResume() — the session to confirm, not yet trusted. */
   private readonly resumeCandidate: VexSession | null
 
@@ -169,10 +254,7 @@ export class VexConnect {
   private disconnectHandlers: Array<() => void> = []
   private errorHandlers:      Array<(e: Error) => void> = []
 
-  constructor(
-    opts: VexConnectOptions,
-    resume?: { sid: string; sessionKey: Uint8Array; session: VexSession },
-  ) {
+  constructor(opts: VexConnectOptions, resume?: ResumeState) {
     this.sid             = resume?.sid ?? crypto.randomUUID()
     this.resumeCandidate = resume?.session ?? null
     this.keyPair         = resume ? null : generateX25519KeyPair()
@@ -182,6 +264,17 @@ export class VexConnect {
       dappUrl:  opts.dappUrl,
       dappIcon: opts.dappIcon ?? '',
       connectTimeoutMs: opts.connectTimeoutMs ?? 300_000,
+      chainId: opts.chainId ?? VEXANIUM_CHAIN_ID,
+      requireV2: opts.requireV2 ?? false,
+    }
+    this.verifyAccountKey = opts.verifyAccountKey ?? (opts.rpcUrl ? rpcAccountKeyVerifier(opts.rpcUrl) : null)
+    if (this.opts.requireV2 && !this.verifyAccountKey)
+      throw new Error('VexConnect: requireV2 needs rpcUrl or verifyAccountKey to check the wallet account on-chain')
+    if (resume?.protocol === 2) {
+      this.protocol    = 2
+      this.keysV2      = directionalKeysV2(resume.sessionKey)
+      this.lastRecvSeq = resume.lastRecvSeq ?? 0
+      this.lastSendSeq = resume.lastSendSeq ?? 0
     }
 
     // Mobile browsers suspend/kill the WS while the tab is backgrounded (e.g.
@@ -249,7 +342,15 @@ export class VexConnect {
       clearPersisted()
       return null
     }
-    const vc = new VexConnect(opts, { sid: p.sid, sessionKey, session: p.session })
+    const protocol = p.protocol ?? 1
+    if (opts.requireV2 && (protocol !== 2 || !p.session.accountVerified)) {
+      clearPersisted()
+      return null
+    }
+    const vc = new VexConnect(opts, {
+      sid: p.sid, sessionKey, session: p.session,
+      protocol, lastRecvSeq: p.lastRecvSeq, lastSendSeq: p.lastSendSeq,
+    })
     if (p.walletDeepLink || p.walletName) {
       vc.setWalletInfo(p.walletDeepLink ?? null, p.walletName ?? null)
     }
@@ -275,6 +376,8 @@ export class VexConnect {
       name:  this.opts.dappName,
       url:   this.opts.dappUrl,
       pub:   toBase64Url(this.keyPair.publicKey),
+      v:     '2',
+      chain: this.opts.chainId,
     })
     if (this.opts.dappIcon) p.set('icon', this.opts.dappIcon)
     return `vexconnect://wc?${p}`
@@ -317,9 +420,15 @@ export class VexConnect {
       this.connectResolve = resolve
       this.connectReject  = reject
 
+      if (this.pairingClosed) {
+        reject(new Error('VexConnect: this pairing has ended; create a new VexConnect to pair again'))
+        return
+      }
       const timer = setTimeout(() => {
         this.cleanup()
-        reject(new Error('VexConnect: timed out waiting for wallet approval'))
+        reject(new Error(this.verifyFailed
+          ? 'VexConnect: the wallet approval could not be verified on-chain'
+          : 'VexConnect: timed out waiting for wallet approval'))
       }, this.opts.connectTimeoutMs)
 
       try {
@@ -380,7 +489,7 @@ export class VexConnect {
 
       this.ws.addEventListener('open', () => {
         void this.send({ type: 'subscribe', topic: this.sid })
-        void this.send({ type: 'ping', topic: this.sid })
+        void this.sendPing()
       })
 
       this.ws.addEventListener('message', (ev: MessageEvent<string>) => {
@@ -480,36 +589,255 @@ export class VexConnect {
       // resolves this - every payload-bearing send happens after a session
       // exists, by which point sessionKey is always set.
       if (!this.sessionKey) return
-      wire.payload = await encryptPayload(this.sessionKey, JSON.stringify(msg.payload))
+      if (this.protocol === 2 && this.keysV2) {
+        const payload = { ...msg.payload, seq: this.nextSendSeq() }
+        wire.v = 2
+        wire.payload = await encryptPayload(this.keysV2.d2w, JSON.stringify(payload), aadV2(msg.type, this.sid))
+      } else {
+        wire.payload = await encryptPayload(this.sessionKey, JSON.stringify(msg.payload))
+      }
     }
     if (ws.readyState !== WebSocket.OPEN) return
     ws.send(JSON.stringify(wire))
   }
 
-  private async handleMsg(raw: string) {
+  /** v1: bare ping (wallets answer any ping). v2: encrypted ping whose nonce
+   * the wallet must echo inside an encrypted pong. */
+  private sendPing() {
+    if (this.protocol === 2) {
+      this.pingNonce = toBase64Url(crypto.getRandomValues(new Uint8Array(16)))
+      return this.send({ type: 'ping', topic: this.sid, payload: { nonce: this.pingNonce } })
+    }
+    return this.send({ type: 'ping', topic: this.sid })
+  }
+
+  /** Strictly increasing and clock-based, so a peer that restarted without
+   * stored counters still sends numbers above everything it sent before. */
+  private nextSendSeq(): number {
+    this.lastSendSeq = Math.max(this.lastSendSeq + 1, Date.now())
+    this.persistSeq()
+    return this.lastSendSeq
+  }
+
+  private persistSeq() {
+    if (this.protocol !== 2 || !this.session) return
+    const p = loadPersisted()
+    if (p && p.sid === this.sid) savePersisted({ ...p, lastRecvSeq: this.lastRecvSeq, lastSendSeq: this.lastSendSeq })
+  }
+
+  /**
+   * Messages are handled one at a time in arrival order, so the seq replay
+   * guard sees them in order. Slow work of a pairing (the on-chain account
+   * check, the v1 grace delay) runs outside the queue so it cannot hold up
+   * other answers; the returned promise also waits for it.
+   */
+  private handleMsg(raw: string): Promise<void> {
+    const step = this.msgQueue.then(() => this.handleMsgSerial(raw))
+    this.msgQueue = step.catch(() => undefined)
+    return step.then((after) => after?.done)
+  }
+
+  /** Runs `fn` after everything already queued. */
+  private enqueue(fn: () => unknown): Promise<void> {
+    const step = this.msgQueue.then(fn)
+    this.msgQueue = step.catch(() => undefined)
+    return step.then(() => undefined, () => undefined)
+  }
+
+  private async handleMsgSerial(raw: string): Promise<{ done: Promise<void> } | void> {
     let wire: RelayWireMsg
     try { wire = JSON.parse(raw) } catch { return }
     if (!wire || typeof wire !== 'object' || typeof wire.type !== 'string') return
 
-    const type = wire.type
-
-    // Key to open this message with. During a fresh pairing it is derived from
-    // the wallet's ephemeral X25519 public key, which travels in the clear on
-    // the wallet's session_approve or session_reject. The derived key is only
-    // kept once that message's payload decrypts: anyone who knows the topic
-    // (the relay, or whoever saw the QR) can send a message with a random
-    // `pub`, and locking onto it would make the real wallet's answer
-    // undecryptable.
-    let key = this.sessionKey
-    let pairingKey = false
-    if (!key) {
-      if (!wire.pub || !this.keyPair) return
-      if (type !== 'session_approve' && type !== 'session_reject') return
+    if (!this.sessionKey) {
+      // Fresh pairing: only the wallet's answer can establish the session key.
+      if (this.pairingClosed || typeof wire.pub !== 'string' || !this.keyPair) return
+      if (wire.type !== 'session_approve' && wire.type !== 'session_reject') return
+      if (wire.v === 2) return this.handlePairingV2(wire)
+      if (this.opts.requireV2 || this.v2ApproveSeen) return
+      let key: Uint8Array
       try {
         key = deriveSessionKey(this.keyPair.secretKey, fromBase64Url(wire.pub))
       } catch { return }
-      pairingKey = true
+      if (!this.verifyAccountKey) return this.handleV1(wire, key, true)
+      // The dApp can verify accounts, so prefer a v2 wallet: anyone who saw
+      // the QR code can send a v1 approval, which proves nothing.
+      const done = new Promise<void>((resolve) => setTimeout(() => {
+        void this.enqueue(() => {
+          if (this.v2ApproveSeen || this.sessionKey || this.pairingClosed) return
+          return this.handleV1(wire, key, true)
+        }).then(resolve)
+      }, V1_GRACE_MS))
+      return { done }
     }
+    if (this.protocol === 2) return this.handleSessionV2(wire)
+    return this.handleV1(wire, this.sessionKey, false)
+  }
+
+  /** Decrypts a v2 envelope received from the wallet. Returns the payload
+   * object only if it opens with the wallet->dApp key and its routing fields
+   * (type, topic) match the ones it was sealed with. */
+  private async openV2(wire: RelayWireMsg, w2d: Uint8Array): Promise<Record<string, unknown> | null> {
+    if (wire.v !== 2 || wire.topic !== this.sid || !wire.payload) return null
+    try {
+      const parsed: unknown = JSON.parse(await decryptPayload(w2d, wire.payload, aadV2(wire.type, this.sid)))
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+      const p = parsed as Record<string, unknown>
+      if (typeof p.seq !== 'number' || !Number.isSafeInteger(p.seq) || p.seq <= 0) return null
+      return p
+    } catch {
+      return null
+    }
+  }
+
+  private async handlePairingV2(wire: RelayWireMsg): Promise<{ done: Promise<void> } | void> {
+    if (!this.keyPair || typeof wire.pub !== 'string' || !X25519_PUB_RE.test(wire.pub)) return
+    let master: Uint8Array
+    try {
+      master = deriveMasterKeyV2(this.keyPair.secretKey, fromBase64Url(wire.pub), this.sid)
+    } catch { return }
+    const keys = directionalKeysV2(master)
+    const payload = await this.openV2(wire, keys.w2d)
+    if (!payload || this.sessionKey || this.session) return
+
+    if (wire.type === 'session_reject') {
+      if (typeof payload.reason !== 'string') return
+      this.connectReject?.(new Error(`VexConnect: ${payload.reason}`))
+      this.connectResolve = this.connectReject = null
+      this.cleanup()
+      return
+    }
+
+    // session_approve: the wallet proves it holds a key of the account it
+    // names by signing the pairing (both public keys, session id, chain).
+    const { account, permission, publicKey, sig, ts } = payload
+    if (typeof account !== 'string' || typeof permission !== 'string' || typeof publicKey !== 'string' ||
+        typeof sig !== 'string' || typeof ts !== 'number' || !Number.isSafeInteger(ts)) return
+    // Names are checked before they enter the '|'-joined signed message, so
+    // no field can carry a separator and shift the others.
+    if (!NAME_RE.test(account) || !NAME_RE.test(permission)) return
+    if (Math.abs(Date.now() / 1000 - ts) > APPROVE_MAX_SKEW_SEC) return
+    const digest = approveDigest({
+      sid: this.sid, dappPub: toBase64Url(this.keyPair.publicKey), walletPub: wire.pub,
+      chainId: this.opts.chainId, account, permission, ts,
+    })
+    if (!verifyDigest(digest, sig, publicKey)) return
+
+    this.v2ApproveSeen = true
+    const accept = (accountVerified: boolean) => {
+      if (this.pairingClosed || this.sessionKey || this.session) return
+      this.sessionKey  = master
+      this.keysV2      = keys
+      this.protocol    = 2
+      this.lastRecvSeq = payload.seq as number
+      this.session = { sessionId: this.sid, account, publicKey, permission, protocol: 2, accountVerified }
+      savePersisted({
+        sid: this.sid,
+        sessionKeyB64Url: toBase64Url(master),
+        session: this.session,
+        approvedAt: Date.now(),
+        protocol: 2,
+        lastRecvSeq: this.lastRecvSeq,
+        lastSendSeq: this.lastSendSeq,
+      })
+      this.startKeepalive()
+      this.connectResolve?.(this.session)
+      this.connectResolve = this.connectReject = null
+    }
+    const verify = this.verifyAccountKey
+    if (!verify) { accept(false); return }
+
+    // The on-chain check runs outside the message queue. At most
+    // MAX_PARALLEL_VERIFY run at once so a burst of forged approvals cannot
+    // flood the RPC node from this page; the rest wait their turn rather than
+    // being dropped, so forged approvals cannot crowd out the real one.
+    if (this.verifyWaiters.length >= MAX_VERIFY_QUEUE) return
+    const done = (async () => {
+      await this.acquireVerifySlot()
+      let ok = false
+      try {
+        if (this.pairingClosed || this.session) return
+        ok = await verify(account, permission, publicKey)
+      } catch {
+        ok = false
+      } finally {
+        this.releaseVerifySlot()
+      }
+      // Unverified approvals are dropped without showing anything from the
+      // message; the timeout then reports that verification failed.
+      if (ok) await this.enqueue(() => accept(true))
+      else this.verifyFailed = true
+    })()
+    return { done }
+  }
+
+  private acquireVerifySlot(): Promise<void> {
+    if (this.verifying < MAX_PARALLEL_VERIFY) {
+      this.verifying++
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => this.verifyWaiters.push(resolve))
+  }
+
+  /** Hands the slot straight to the next waiter, if any. */
+  private releaseVerifySlot() {
+    const next = this.verifyWaiters.shift()
+    if (next) next()
+    else this.verifying--
+  }
+
+  private async handleSessionV2(wire: RelayWireMsg) {
+    if (!this.keysV2) return
+    const payload = await this.openV2(wire, this.keysV2.w2d)
+    if (!payload) return
+    // Replay guard: every wallet message must carry a higher seq than the last one accepted.
+    const seq = payload.seq as number
+    if (seq <= this.lastRecvSeq) return
+    this.lastRecvSeq = seq
+    this.persistSeq()
+
+    if (wire.type === 'response') {
+      this.handleResponse(payload)
+    } else if (wire.type === 'pong') {
+      if (!this.pingNonce || payload.nonce !== this.pingNonce) return
+      this.pingNonce = null
+      this.pongResolve?.()
+    } else if (wire.type === 'session_delete') {
+      this.endSession()
+    }
+  }
+
+  private handleResponse(payload: Record<string, unknown>) {
+    // A response carries exactly one of txId or error. The dApp's own
+    // request envelope (with actions) resent as a response would otherwise
+    // resolve the pending request as a success before the user has signed.
+    const rid = payload.requestId
+    if (typeof rid !== 'string' || 'actions' in payload) return
+    const ok  = typeof payload.txId === 'string' && payload.txId.length > 0
+    const err = typeof payload.error === 'string'
+    if (ok === err) return
+    const p = this.pending.get(rid)
+    if (!p) return
+    this.pending.delete(rid)
+    if (err) p.reject(new Error(payload.error as string))
+    else p.resolve({
+      txId: payload.txId as string,
+      blockNum: typeof payload.blockNum === 'number' ? payload.blockNum : 0,
+    })
+  }
+
+  private endSession() {
+    this.session = null
+    clearPersisted()
+    this.cleanup()
+    this.disconnectHandlers.forEach(fn => fn())
+  }
+
+  /** Protocol v1 (wallets on SDK < 1.1.0). One key for both directions and
+   * no binding of type/topic to the ciphertext, so each type accepts only the
+   * payload shape it really carries. */
+  private async handleV1(wire: RelayWireMsg, key: Uint8Array, pairingKey: boolean) {
+    const type = wire.type
 
     // A payload that does not decrypt with the session key, or is not a JSON
     // object, did not come from the wallet: drop the message.
@@ -522,12 +850,8 @@ export class VexConnect {
       } catch { return }
     }
 
-    // The type travels in the clear and both directions share one key, so an
-    // envelope captured from one message can be resent under another type.
-    // Until protocol v2 binds the type to the ciphertext, each type accepts
-    // only the payload shape it really carries, and pairing answers count
-    // only while pairing (which also stops a replayed approve from renewing
-    // a stored session).
+    // Pairing answers count only while pairing (which also stops a replayed
+    // approve from renewing a stored session).
     if (type === 'session_approve' || type === 'session_reject') {
       if (!pairingKey || this.session) return
     }
@@ -547,12 +871,14 @@ export class VexConnect {
       const account   = payload?.account   as string | undefined
       const publicKey = payload?.publicKey as string | undefined
       if (!account || !publicKey) return
-      this.session = { sessionId: this.sid, account, publicKey }
+      this.protocol = 1
+      this.session = { sessionId: this.sid, account, publicKey, protocol: 1, accountVerified: false }
       savePersisted({
         sid: this.sid,
         sessionKeyB64Url: toBase64Url(key),
         session: this.session,
         approvedAt: Date.now(),
+        protocol: 1,
       })
       this.startKeepalive()
       this.connectResolve?.(this.session)
@@ -570,27 +896,11 @@ export class VexConnect {
     }
 
     else if (type === 'response') {
-      // A response carries exactly one of txId or error. The dApp's own
-      // request envelope (with actions) resent as a response would otherwise
-      // resolve the pending request as a success before the user has signed.
-      const rid = payload?.requestId
-      if (typeof rid !== 'string' || !payload || 'actions' in payload) return
-      const ok  = typeof payload.txId === 'string' && payload.txId.length > 0
-      const err = typeof payload.error === 'string'
-      if (ok === err) return
-      const p = this.pending.get(rid)
-      if (!p) return
-      this.pending.delete(rid)
-      if (err) p.reject(new Error(payload.error as string))
-      else p.resolve({
-        txId: payload.txId as string,
-        blockNum: typeof payload.blockNum === 'number' ? payload.blockNum : 0,
-      })
+      if (payload) this.handleResponse(payload)
     }
 
     else if (type === 'pong') {
-      // Wallets send pong without a payload in protocol v1, so it cannot be
-      // authenticated yet; protocol v2 will encrypt ping/pong with a nonce.
+      // v1 wallets send pong without a payload, so it cannot be authenticated.
       this.pongResolve?.()
     }
 
@@ -598,10 +908,7 @@ export class VexConnect {
       // Only a delete the wallet encrypted ends the session; a bare one can be
       // sent by anyone who knows the topic.
       if (!payload) return
-      this.session = null
-      clearPersisted()
-      this.cleanup()
-      this.disconnectHandlers.forEach(fn => fn())
+      this.endSession()
     }
   }
 
@@ -611,7 +918,7 @@ export class VexConnect {
   private startKeepalive() {
     this.stopKeepalive()
     this.keepaliveTimer = setInterval(() => {
-      if (this.ws?.readyState === WebSocket.OPEN) void this.send({ type: 'ping', topic: this.sid })
+      if (this.ws?.readyState === WebSocket.OPEN) void this.sendPing()
     }, KEEPALIVE_INTERVAL_MS)
   }
 
@@ -621,6 +928,7 @@ export class VexConnect {
   }
 
   private cleanup() {
+    this.pairingClosed = true
     this.stopKeepalive()
     try { this.ws?.close() } catch { /* ignore */ }
     this.ws = null

@@ -56,7 +56,7 @@ const msg = (o) => JSON.stringify(o)
   const w = wallet(dappPub)
   const env = await encryptPayload(w.key, JSON.stringify({ account: 'alice', publicKey: 'PUB_K1_x' }))
   await vc.handleMsg(msg({ type: 'session_approve', topic: sid, payload: env, pub: w.pub }))
-  assert.deepEqual(state.approved, { sessionId: sid, account: 'alice', publicKey: 'PUB_K1_x' })
+  assert.deepEqual(state.approved, { sessionId: sid, account: 'alice', publicKey: 'PUB_K1_x', protocol: 1, accountVerified: false })
 
   // 2. After pairing: a bare session_delete is ignored, an encrypted one ends the session.
   await vc.handleMsg(msg({ type: 'session_delete', topic: sid }))

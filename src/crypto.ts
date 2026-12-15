@@ -43,6 +43,40 @@ export function deriveSessionKey(secretKey: Uint8Array, peerPublicKey: Uint8Arra
   return hkdf(sha256, shared, undefined, HKDF_INFO, 32)
 }
 
+// ─── Protocol v2 keys ─────────────────────────────────────────────────────────
+// v2 derives one master key per session (bound to the session id via the HKDF
+// salt) and, from it, one key per direction, so a message can never be
+// reflected back to its sender. Only the master key is stored for resume.
+
+const V2_MASTER_INFO = new TextEncoder().encode('vexconnect-session-key-v2')
+const V2_D2W_INFO    = new TextEncoder().encode('vexconnect-v2-d2w')
+const V2_W2D_INFO    = new TextEncoder().encode('vexconnect-v2-w2d')
+
+/** ECDH(secretKey, peerPublicKey) -> HKDF-SHA256(salt = sid) -> 32-byte v2 master key. */
+export function deriveMasterKeyV2(secretKey: Uint8Array, peerPublicKey: Uint8Array, sid: string): Uint8Array {
+  const shared = x25519.getSharedSecret(secretKey, peerPublicKey)
+  return hkdf(sha256, shared, new TextEncoder().encode(sid), V2_MASTER_INFO, 32)
+}
+
+export interface DirectionalKeys {
+  /** dApp -> wallet */
+  d2w: Uint8Array
+  /** wallet -> dApp */
+  w2d: Uint8Array
+}
+
+export function directionalKeysV2(master: Uint8Array): DirectionalKeys {
+  return {
+    d2w: hkdf(sha256, master, undefined, V2_D2W_INFO, 32),
+    w2d: hkdf(sha256, master, undefined, V2_W2D_INFO, 32),
+  }
+}
+
+/** AES-GCM additional data for v2: binds the clear routing fields to the ciphertext. */
+export function aadV2(type: string, topic: string): Uint8Array {
+  return new TextEncoder().encode(`vexconnect-v2|${type}|${topic}`)
+}
+
 function toBase64(bytes: Uint8Array): string {
   let bin = ''
   for (const b of bytes) bin += String.fromCharCode(b)
@@ -67,17 +101,24 @@ function importKey(rawKey: Uint8Array): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', rawKey as BufferSource, 'AES-GCM', false, ['encrypt', 'decrypt'])
 }
 
-export async function encryptPayload(rawKey: Uint8Array, plaintext: string): Promise<Envelope> {
+function gcmParams(iv: Uint8Array, aad?: Uint8Array): AesGcmParams {
+  const p: AesGcmParams = { name: 'AES-GCM', iv: iv as BufferSource }
+  if (aad) p.additionalData = aad as BufferSource
+  return p
+}
+
+/** `aad` is used by protocol v2 only; v1 envelopes carry none. */
+export async function encryptPayload(rawKey: Uint8Array, plaintext: string, aad?: Uint8Array): Promise<Envelope> {
   const key = await importKey(rawKey)
   const iv = crypto.getRandomValues(new Uint8Array(12))
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv as BufferSource }, key, new TextEncoder().encode(plaintext))
+  const ct = await crypto.subtle.encrypt(gcmParams(iv, aad), key, new TextEncoder().encode(plaintext))
   return { iv: toBase64(iv), ct: toBase64(new Uint8Array(ct)) }
 }
 
-export async function decryptPayload(rawKey: Uint8Array, env: Envelope): Promise<string> {
+export async function decryptPayload(rawKey: Uint8Array, env: Envelope, aad?: Uint8Array): Promise<string> {
   const key = await importKey(rawKey)
   const pt = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: fromBase64(env.iv) as BufferSource },
+    gcmParams(fromBase64(env.iv), aad),
     key,
     fromBase64(env.ct) as BufferSource,
   )
