@@ -140,9 +140,30 @@ const BG_LIGHT = '#FFFFFF'
  * The color is painted onto a 1x1 canvas, so any syntax the browser supports
  * (hex, rgb, hsl, oklch, display-p3) is measured.
  */
+/** Parses an opaque `#rrggbb` value, the form canvases serialize sRGB colors to. */
+function parseHex(v: string): [number, number, number] | null {
+  const m = /^#([0-9a-f]{6})$/i.exec(v)
+  if (!m) return null
+  const n = parseInt(m[1], 16)
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+
+/** True when the canvas returns the pixels it painted (within noise). */
+function canvasReadsBack(ctx: CanvasRenderingContext2D): boolean {
+  const ref = [53, 104, 228]
+  ctx.clearRect(0, 0, 1, 1)
+  ctx.fillStyle = '#3568e4'
+  ctx.fillRect(0, 0, 1, 1)
+  const d = ctx.getImageData(0, 0, 1, 1).data
+  return d[3] === 255 && ref.every((c, i) => Math.abs(d[i] - c) <= 2)
+}
+
 function toRgb(color: string): [number, number, number] | null {
   try {
     let value = color
+    // The canvas paints currentcolor as black, but in the modal it means the
+    // button's own text color: it cannot be measured here.
+    if (/^\s*currentcolor\s*$/i.test(value)) return null
     if (/var\(/i.test(value)) {
       // An undefined variable falls back to the inherited color: probe under
       // two different parent colors and reject the value if the result follows.
@@ -172,6 +193,10 @@ function toRgb(color: string): [number, number, number] | null {
     ctx.fillStyle = '#ffffff'
     ctx.fillStyle = value
     if (String(ctx.fillStyle) !== first) return null
+    // Anti-fingerprinting browsers can return fake pixel data. Paint a known
+    // color first; if it does not read back, use the serialized fillStyle.
+    if (!canvasReadsBack(ctx)) return parseHex(first)
+    ctx.fillStyle = value
     ctx.clearRect(0, 0, 1, 1)
     ctx.fillRect(0, 0, 1, 1)
     const [r, g, b, alpha] = ctx.getImageData(0, 0, 1, 1).data
