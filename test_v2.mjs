@@ -248,15 +248,20 @@ async function paired(extra) {
 {
   assert.throws(() => new VexConnect({ dappName: 'T', dappUrl: 'https://d', requireV2: true }), /requireV2/)
   const d = dapp({ requireV2: true })
+  let legacy = 0
+  d.vc.on('legacyWallet', () => { legacy++ })
   const kp = generateX25519KeyPair()
   const key = deriveSessionKey(kp.secretKey, fromBase64Url(d.dappPubB64))
-  await d.vc.handleMsg(msg({ type: 'session_approve', topic: d.sid, pub: toBase64Url(kp.publicKey),
-    payload: await encryptPayload(key, JSON.stringify({ account: 'alice', publicKey: accountPub })) }))
+  const v1Approve = async () => msg({ type: 'session_approve', topic: d.sid, pub: toBase64Url(kp.publicKey),
+    payload: await encryptPayload(key, JSON.stringify({ account: 'alice', publicKey: accountPub })) })
+  await d.vc.handleMsg(await v1Approve())
+  await d.vc.handleMsg(await v1Approve())
   assert.equal(d.state.approved, null, 'v1 approve ignored under requireV2')
+  assert.equal(legacy, 1, 'legacyWallet fires once per pairing')
   const w = wallet(d)
   await d.vc.handleMsg(await w.approve())
   assert.equal(d.state.approved?.accountVerified, true)
-  console.log('PASS: requireV2 ignores v1 wallets and refuses to run without an account check')
+  console.log('PASS: requireV2 ignores v1 wallets (legacyWallet fires once) and refuses to run without an account check')
 }
 
 // 10. Without a verifier (transition default) a v2 approval is signature-checked but not account-verified.

@@ -253,6 +253,8 @@ export class VexConnect {
 
   private disconnectHandlers: Array<() => void> = []
   private errorHandlers:      Array<(e: Error) => void> = []
+  private legacyWalletHandlers: Array<() => void> = []
+  private legacyWalletSeen = false
 
   constructor(opts: VexConnectOptions, resume?: ResumeState) {
     this.sid             = resume?.sid ?? crypto.randomUUID()
@@ -402,10 +404,17 @@ export class VexConnect {
 
   on(event: 'disconnect', fn: () => void): this
   on(event: 'error', fn: (e: Error) => void): this
+  /**
+   * Fired once per pairing when `requireV2` is on and a protocol v1 wallet
+   * approves. The approval is ignored and pairing keeps waiting. Unauthenticated
+   * hint only: use it to ask the user to update their wallet app.
+   */
+  on(event: 'legacyWallet', fn: () => void): this
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   on(event: string, fn: (...a: any[]) => void): this {
     if (event === 'disconnect') this.disconnectHandlers.push(fn as () => void)
     if (event === 'error')      this.errorHandlers.push(fn as (e: Error) => void)
+    if (event === 'legacyWallet') this.legacyWalletHandlers.push(fn as () => void)
     return this
   }
 
@@ -654,7 +663,13 @@ export class VexConnect {
       if (this.pairingClosed || typeof wire.pub !== 'string' || !this.keyPair) return
       if (wire.type !== 'session_approve' && wire.type !== 'session_reject') return
       if (wire.v === 2) return this.handlePairingV2(wire)
-      if (this.opts.requireV2 || this.v2ApproveSeen) return
+      if (this.opts.requireV2 || this.v2ApproveSeen) {
+        if (this.opts.requireV2 && !this.v2ApproveSeen && !this.legacyWalletSeen && wire.type === 'session_approve') {
+          this.legacyWalletSeen = true
+          this.legacyWalletHandlers.forEach(fn => fn())
+        }
+        return
+      }
       let key: Uint8Array
       try {
         key = deriveSessionKey(this.keyPair.secretKey, fromBase64Url(wire.pub))
