@@ -389,6 +389,36 @@ async function paired(extra) {
   console.log('PASS: requireV2 discards stored v2 sessions without a verified account')
 }
 
+// 18. Forged approvals beyond the parallel limit wait instead of crowding out the real one.
+{
+  let calls = 0
+  const slow = async (...a) => { calls++; await new Promise(r => setTimeout(r, 30)); return verifier(...a) }
+  const d = dapp({ verifyAccountKey: slow })
+  const forged = []
+  for (let i = 0; i < 8; i++) forged.push(d.vc.handleMsg(await wallet(d).approve({ priv: secp256k1.utils.randomSecretKey() })))
+  const real = d.vc.handleMsg(await wallet(d).approve())
+  await Promise.all([...forged, real])
+  assert.equal(d.state.approved?.account, 'alice')
+  assert.equal(d.state.approved?.accountVerified, true)
+  console.log('PASS: real approval is still verified behind a burst of forged ones')
+}
+
+// 19. Timeout after a failed on-chain check says so; a closed pairing cannot be reused.
+{
+  const RealWS = globalThis.WebSocket
+  globalThis.WebSocket = class { static OPEN = 1; readyState = 0; addEventListener() {} send() {} close() {} }
+  try {
+    const d = dapp({ connectTimeoutMs: 200 })
+    const err = d.vc.connect().catch((e) => e)
+    await d.vc.handleMsg(await wallet(d).approve({ priv: secp256k1.utils.randomSecretKey() }))
+    assert.match((await err).message, /could not be verified/)
+    assert.match((await d.vc.connect().catch((e) => e)).message, /create a new VexConnect/)
+  } finally {
+    globalThis.WebSocket = RealWS
+  }
+  console.log('PASS: failed verification is reported at timeout; ended pairings cannot be reused')
+}
+
 console.log('test_v2: all checks passed')
 
 // Paired sessions start keepalive intervals; exit explicitly once all checks ran.

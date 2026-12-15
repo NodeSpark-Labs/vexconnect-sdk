@@ -44,8 +44,10 @@ const RECONNECT_MAX_ATTEMPTS  = 5
  * signed v2 approval from the real wallet can arrive and take precedence. */
 const V1_GRACE_MS = 3_000
 
-/** Max on-chain checks of v2 approvals running at once during one pairing. */
+/** Max on-chain checks of v2 approvals running at once during one pairing;
+ * further approvals wait in line (up to MAX_VERIFY_QUEUE) instead of being dropped. */
 const MAX_PARALLEL_VERIFY = 4
+const MAX_VERIFY_QUEUE = 64
 
 /** Antelope account/permission name, and a base64url X25519 public key. */
 const NAME_RE = /^[a-z1-5.]{1,13}$/
@@ -224,6 +226,9 @@ export class VexConnect {
   /** A v2 approval with a valid signature arrived during this pairing. */
   private v2ApproveSeen = false
   private verifying = 0
+  private verifyWaiters: Array<() => void> = []
+  /** A v2 approval with a valid signature failed the on-chain account check. */
+  private verifyFailed = false
   /** Set only when constructed via tryResume() — the session to confirm, not yet trusted. */
   private readonly resumeCandidate: VexSession | null
 
@@ -415,9 +420,15 @@ export class VexConnect {
       this.connectResolve = resolve
       this.connectReject  = reject
 
+      if (this.pairingClosed) {
+        reject(new Error('VexConnect: this pairing has ended; create a new VexConnect to pair again'))
+        return
+      }
       const timer = setTimeout(() => {
         this.cleanup()
-        reject(new Error('VexConnect: timed out waiting for wallet approval'))
+        reject(new Error(this.verifyFailed
+          ? 'VexConnect: the wallet approval could not be verified on-chain'
+          : 'VexConnect: timed out waiting for wallet approval'))
       }, this.opts.connectTimeoutMs)
 
       try {
@@ -736,18 +747,43 @@ export class VexConnect {
     const verify = this.verifyAccountKey
     if (!verify) { accept(false); return }
 
-    // The on-chain check runs outside the message queue; a burst of forged
-    // approvals is capped so it cannot flood the RPC node from this page.
-    if (this.verifying >= MAX_PARALLEL_VERIFY) return
-    this.verifying++
+    // The on-chain check runs outside the message queue. At most
+    // MAX_PARALLEL_VERIFY run at once so a burst of forged approvals cannot
+    // flood the RPC node from this page; the rest wait their turn rather than
+    // being dropped, so forged approvals cannot crowd out the real one.
+    if (this.verifyWaiters.length >= MAX_VERIFY_QUEUE) return
     const done = (async () => {
+      await this.acquireVerifySlot()
       let ok = false
-      try { ok = await verify(account, permission, publicKey) } catch { ok = false } finally { this.verifying-- }
-      // Unverified approvals are dropped silently, like any other message
-      // that does not check out.
+      try {
+        if (this.pairingClosed || this.session) return
+        ok = await verify(account, permission, publicKey)
+      } catch {
+        ok = false
+      } finally {
+        this.releaseVerifySlot()
+      }
+      // Unverified approvals are dropped without showing anything from the
+      // message; the timeout then reports that verification failed.
       if (ok) await this.enqueue(() => accept(true))
+      else this.verifyFailed = true
     })()
     return { done }
+  }
+
+  private acquireVerifySlot(): Promise<void> {
+    if (this.verifying < MAX_PARALLEL_VERIFY) {
+      this.verifying++
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => this.verifyWaiters.push(resolve))
+  }
+
+  /** Hands the slot straight to the next waiter, if any. */
+  private releaseVerifySlot() {
+    const next = this.verifyWaiters.shift()
+    if (next) next()
+    else this.verifying--
   }
 
   private async handleSessionV2(wire: RelayWireMsg) {

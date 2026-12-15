@@ -81,6 +81,8 @@ Wallets on VexConnect protocol v2 sign the pairing with a key of the account the
 
 - `chainId` — chain the wallet must sign for. Default: Vexanium mainnet.
 - `requireV2` — when `true`, wallets that only speak protocol v1 cannot connect. Keep it `false` until the wallets your users run have updated.
+- While `requireV2` is `false`, a v1 approval can still connect (with `accountVerified: false`); the short wait the SDK applies to v1 approvals when an account check is configured is not a protection. Rely only on `requireV2: true` or on `accountVerified === true`.
+- Check `session.permission` too if your dApp needs a specific permission (for example only `active`).
 - Treat `account`/`publicKey` as a claim unless `accountVerified` is `true`. Even then, ask for a signed challenge before using the account for login.
 
 #### `VexConnectResult`
