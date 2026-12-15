@@ -134,12 +134,6 @@ const BG_LIGHT = '#FFFFFF'
 
 // ─── Color helpers (accent-aware ink and focus ring) ─────────────────────────
 
-/**
- * Measures a CSS color as opaque sRGB [r, g, b] (0-255), or null when it cannot
- * be measured: rejected by the browser, an unresolved `var()`, or not opaque.
- * The color is painted onto a 1x1 canvas, so any syntax the browser supports
- * (hex, rgb, hsl, oklch, display-p3) is measured.
- */
 /** Parses an opaque `#rrggbb` value, the form canvases serialize sRGB colors to. */
 function parseHex(v: string): [number, number, number] | null {
   const m = /^#([0-9a-f]{6})$/i.exec(v)
@@ -158,6 +152,12 @@ function canvasReadsBack(ctx: CanvasRenderingContext2D): boolean {
   return d[3] === 255 && ref.every((c, i) => Math.abs(d[i] - c) <= 2)
 }
 
+/**
+ * Measures a CSS color as opaque sRGB [r, g, b] (0-255), or null when it cannot
+ * be measured: rejected by the browser, an unresolved `var()`, or not opaque.
+ * The color is painted onto a 1x1 canvas, so any syntax the browser supports
+ * (hex, rgb, hsl, oklch, display-p3) is measured.
+ */
 function toRgb(color: string): [number, number, number] | null {
   try {
     let value = color
