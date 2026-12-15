@@ -80,7 +80,7 @@ const { session, bridge } = await openVexConnectModal({
 Wallets on VexConnect protocol v2 sign the pairing with a key of the account they connect. With `rpcUrl` (or your own `verifyAccountKey(account, permission, publicKey)`), the SDK checks that this key belongs to the account on chain, and the session gets `accountVerified: true`.
 
 - `chainId` — chain the wallet must sign for. Default: Vexanium mainnet.
-- `requireV2` — when `true`, wallets that only speak protocol v1 cannot connect. Keep it `false` until the wallets your users run have updated.
+- `requireV2` — when `true`, wallets that only speak protocol v1 cannot connect. Keep it `false` until the wallets your users run have updated. The modal tells users of such wallets to update (see the `legacyWallet` event).
 - While `requireV2` is `false`, a v1 approval can still connect (with `accountVerified: false`); the short wait the SDK applies to v1 approvals when an account check is configured is not a protection. Rely only on `requireV2: true` or on `accountVerified === true`.
 - Check `session.permission` too if your dApp needs a specific permission (for example only `active`).
 - Treat `account`/`publicKey` as a claim unless `accountVerified` is `true`. Even then, ask for a signed challenge before using the account for login.
@@ -156,6 +156,14 @@ bridge.on('disconnect', () => {
 
 bridge.on('error', (err) => {
   console.error('Connection error:', err.message)
+})
+```
+
+With `requireV2: true`, a wallet that only speaks protocol v1 cannot connect. The first time such a wallet approves during a pairing, `legacyWallet` fires so you can ask the user to update their wallet app (the built-in modal shows this notice for you). The approval is still ignored and pairing keeps waiting. The event is an unauthenticated hint, since anyone who saw the QR code can trigger it: use it only to show a message.
+
+```ts
+bridge.on('legacyWallet', () => {
+  showNotice('Update your wallet app to connect')
 })
 ```
 

@@ -134,21 +134,47 @@ const BG_LIGHT = '#FFFFFF'
 
 // ─── Color helpers (accent-aware ink and focus ring) ─────────────────────────
 
-/** Resolves any CSS color to [r, g, b] (0-255) through a canvas, or null. */
+/** Parses `#rrggbb` or `rgb(a)(r, g, b...)` into [r, g, b] (0-255). */
+function parseRgb(v: string): [number, number, number] | null {
+  const hex = /^#([0-9a-f]{6})$/i.exec(v)
+  if (hex) {
+    const n = parseInt(hex[1], 16)
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+  }
+  const rgb = /^rgba?\((\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?)/i.exec(v)
+  return rgb ? [Math.round(Number(rgb[1])), Math.round(Number(rgb[2])), Math.round(Number(rgb[3]))] : null
+}
+
+/**
+ * Resolves a CSS color to [r, g, b], or null when it cannot be measured
+ * (unknown syntax, or a color space this code does not convert). `var()` is
+ * resolved against the page through a probe element.
+ */
 function toRgb(color: string): [number, number, number] | null {
   try {
+    let value = color
+    if (/var\(/i.test(value)) {
+      const probe = document.createElement('span')
+      probe.style.color = value
+      probe.style.display = 'none'
+      document.body.appendChild(probe)
+      value = getComputedStyle(probe).color
+      probe.remove()
+      const direct = parseRgb(value)
+      if (direct) return direct
+    }
     const ctx = document.createElement('canvas').getContext('2d')
     if (!ctx) return null
+    // Two sentinels: a color the canvas rejects leaves the previous value.
     ctx.fillStyle = '#000000'
-    ctx.fillStyle = color
-    const v = String(ctx.fillStyle)
-    const hex = /^#([0-9a-f]{6})$/i.exec(v)
-    if (hex) {
-      const n = parseInt(hex[1], 16)
-      return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
-    }
-    const rgb = /^rgba?\((\d+),\s*(\d+),\s*(\d+)/i.exec(v)
-    return rgb ? [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])] : null
+    ctx.fillStyle = value
+    const a = String(ctx.fillStyle)
+    ctx.fillStyle = '#ffffff'
+    ctx.fillStyle = value
+    const b = String(ctx.fillStyle)
+    if (a !== b) return null
+    const v = a
+    return parseRgb(v)
   } catch {
     return null
   }
@@ -174,8 +200,11 @@ interface AccentTokens { accent: string, ink: string, ringDark: string, ringLigh
  * stays visible (>= 3:1) on both the dark and the light card.
  */
 function accentTokens(accentOpt: string | undefined): AccentTokens {
-  const accent = accentOpt ?? DEFAULT_ACCENT
-  const rgb = toRgb(accent) ?? toRgb(DEFAULT_ACCENT) ?? [242, 185, 12]
+  // An accent that cannot be measured falls back to the default, so button
+  // text is never guessed.
+  const measured = accentOpt ? toRgb(accentOpt) : null
+  const accent = measured ? accentOpt as string : DEFAULT_ACCENT
+  const rgb = measured ?? [242, 185, 12]
   const white: [number, number, number] = [255, 255, 255]
   const ink: [number, number, number] = [10, 11, 13]
   const dark: [number, number, number] = [17, 19, 23]
@@ -224,9 +253,9 @@ const CSS = `
 button,a{font:inherit;color:inherit}
 button{background:none;border:0;cursor:pointer;-webkit-tap-highlight-color:transparent}
 a{text-decoration:none}
-:focus{outline:none}
-:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
-.modal:focus-visible{outline:none}
+:focus{outline:2px solid var(--ring);outline-offset:2px}
+:focus:not(:focus-visible){outline:none}
+.modal:focus{outline:none}
 .sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 
 /* Overlay */
@@ -237,7 +266,7 @@ a{text-decoration:none}
 .modal{
   --bg:${BG_DARK};--sf:#181B20;--sf2:#20242B;--bd:rgba(255,255,255,.08);--bd2:rgba(255,255,255,.16);
   --tx:#F4F5F7;--tx2:#A3A9B4;--ok:#34D399;--warn:#F5B946;--err:#F87171;--ring:var(--ring-d);
-  position:relative;width:100%;max-width:380px;max-height:calc(100dvh - 32px);overflow:auto;overscroll-behavior:contain;
+  position:relative;width:100%;max-width:380px;max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px);overflow:auto;overscroll-behavior:contain;
   background:var(--bg);color:var(--tx);border:1px solid var(--bd);border-radius:20px;
   box-shadow:0 24px 64px rgba(0,0,0,.45);
   font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;
@@ -320,16 +349,17 @@ a{text-decoration:none}
 .spin{width:40px;height:40px;margin-bottom:8px;border-radius:50%;border:3px solid var(--sf2);border-top-color:var(--ac);animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .badge-ic{display:flex;align-items:center;justify-content:center;width:52px;height:52px;margin-bottom:8px;border-radius:50%}
-.badge-ic.ok{color:var(--ok);background:color-mix(in srgb,var(--ok) 14%,transparent)}
-.badge-ic.err{color:var(--err);background:color-mix(in srgb,var(--err) 14%,transparent)}
+.badge-ic.ok{color:var(--ok);background:rgba(52,211,153,.14);background:color-mix(in srgb,var(--ok) 14%,transparent)}
+.badge-ic.err{color:var(--err);background:rgba(248,113,113,.14);background:color-mix(in srgb,var(--err) 14%,transparent)}
 .acct{font-size:17px;font-weight:600;line-height:1.3;word-break:break-all}
-.verified{display:inline-flex;align-items:center;gap:4px;padding:3px 10px 3px 8px;border-radius:999px;color:var(--ok);background:color-mix(in srgb,var(--ok) 12%,transparent);font-size:12px;font-weight:600}
+.verified{display:inline-flex;align-items:center;gap:4px;padding:3px 10px 3px 8px;border-radius:999px;color:var(--ok);background:rgba(52,211,153,.12);background:color-mix(in srgb,var(--ok) 12%,transparent);font-size:12px;font-weight:600}
 .key{max-width:100%;padding:4px 10px;border-radius:8px;background:var(--sf);color:var(--tx2);font-family:ui-monospace,'SF Mono',Menlo,monospace;font-size:12px;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .muted{color:var(--tx2);font-size:12px}
 .detail{max-width:100%;color:var(--tx2);font-family:ui-monospace,'SF Mono',Menlo,monospace;font-size:11px;word-break:break-word}
 
 /* Notice: wallet too old for protocol v2 */
-.notice{display:flex;gap:10px;width:100%;margin-top:4px;padding:12px;border-radius:12px;text-align:left;color:var(--tx);background:color-mix(in srgb,var(--warn) 12%,transparent);border:1px solid color-mix(in srgb,var(--warn) 40%,transparent)}
+.notice{display:flex;gap:10px;width:100%;margin-top:4px;padding:12px;border-radius:12px;text-align:left;color:var(--tx);background:rgba(245,185,70,.12);border:1px solid rgba(245,185,70,.4);background:color-mix(in srgb,var(--warn) 12%,transparent);border-color:color-mix(in srgb,var(--warn) 40%,transparent)}
+.notice-slot{display:contents}
 .notice-ic{flex-shrink:0;display:flex;color:var(--warn)}
 .notice-t{font-size:14px;font-weight:600;line-height:1.3}
 .notice-d{margin-top:2px;color:var(--tx2);font-size:13px}
@@ -339,7 +369,7 @@ a{text-decoration:none}
 /* Phone: bottom sheet */
 @media (max-width:480px){
   .overlay{align-items:flex-end;padding:0}
-  .modal{max-width:none;max-height:92dvh;border-radius:20px 20px 0 0;border-bottom:0;padding-bottom:env(safe-area-inset-bottom);animation-name:sheet}
+  .modal{max-width:none;max-height:92vh;max-height:92dvh;border-radius:20px 20px 0 0;border-bottom:0;padding-bottom:env(safe-area-inset-bottom);animation-name:sheet}
   .icon-btn{width:44px;height:44px}
   .back{min-height:44px}
 }
@@ -365,6 +395,8 @@ class VexConnectModal {
   private errMsg = ''
   private legacyWallet = false
   private connectStarted = false
+  private autoOpened = false
+  private mounted = false
   private session: VexSession | null = null
   private dark: boolean
   private accent: AccentTokens
@@ -403,20 +435,25 @@ class VexConnectModal {
       rpcUrl: this.opts.rpcUrl,
       verifyAccountKey: this.opts.verifyAccountKey,
     })
-    vc.on('disconnect', () => { if (this.session) this.unmount() })
-    vc.on('error', (e) => this.showErr(e.message))
+    vc.on('disconnect', () => { if (this.vc === vc && this.session) this.unmount() })
+    vc.on('error', (e) => { if (this.vc === vc && this.mounted) this.showErr(e.message) })
     vc.on('legacyWallet', () => {
-      if (this.vc !== vc || this.legacyWallet) return
+      if (this.vc !== vc || this.legacyWallet || !this.mounted) return
       this.legacyWallet = true
-      if (this.view === 'qr' || this.view === 'connecting') this.render()
+      // Insert the notice in place: a full render would re-run the wallet
+      // auto-open on phones and move keyboard focus.
+      const slot = this.shadow.querySelector<HTMLElement>('.notice-slot')
+      if (slot && !slot.firstChild) slot.appendChild(this.buildLegacyNotice())
       this.announce(`${this.walletName()} needs an update before it can connect.`)
     })
     this.connectStarted = false
+    this.autoOpened = false
     this.legacyWallet = false
     return vc
   }
 
   mount() {
+    this.mounted = true
     this.returnFocus = document.activeElement
     document.body.appendChild(this.host)
     this.render()
@@ -433,6 +470,8 @@ class VexConnectModal {
   }
 
   private unmount() {
+    if (!this.mounted) return
+    this.mounted = false
     document.removeEventListener('keydown', this.onKey)
     this.host.remove()
     const back = this.returnFocus as HTMLElement | null
@@ -665,7 +704,6 @@ class VexConnectModal {
     const name = this.walletName()
     const n = document.createElement('div')
     n.className = 'notice'
-    n.setAttribute('role', 'alert')
     const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent)
     const store = w ? (isIos ? w.appStoreUrl : w.playStoreUrl) ?? w.playStoreUrl ?? w.appStoreUrl : undefined
     n.innerHTML = `
@@ -676,6 +714,13 @@ class VexConnectModal {
         ${store ? `<a href="${escapeHtml(store)}" target="_blank" rel="noopener noreferrer">Update ${escapeHtml(name)}</a>` : ''}
       </div>`
     return n
+  }
+
+  private noticeSlot() {
+    const slot = document.createElement('div')
+    slot.className = 'notice-slot'
+    if (this.legacyWallet) slot.appendChild(this.buildLegacyNotice())
+    return slot
   }
 
   private buildQr() {
@@ -696,7 +741,7 @@ class VexConnectModal {
     hint.textContent = `Scan with ${this.selected?.name ?? 'your wallet'} on your phone.`
     p.appendChild(hint)
 
-    if (this.legacyWallet) p.appendChild(this.buildLegacyNotice())
+    p.appendChild(this.noticeSlot())
 
     const w = this.selected
     if (w?.deepLinkScheme) {
@@ -790,7 +835,7 @@ class VexConnectModal {
       <p class="st">Approve in ${escapeHtml(name)}</p>
       <p class="sd">Open ${escapeHtml(name)} and approve the request from ${escapeHtml(this.opts.dappName)}.</p>`
 
-    if (this.legacyWallet) p.appendChild(this.buildLegacyNotice())
+    p.appendChild(this.noticeSlot())
 
     const wallet = this.selected
     if (wallet?.deepLinkScheme) {
@@ -829,7 +874,8 @@ class VexConnectModal {
       p.appendChild(openBtn)
 
       // On a phone, open the wallet right away.
-      if (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+      if (!this.autoOpened && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+        this.autoOpened = true
         requestAnimationFrame(tryOpen)
       }
     }
@@ -903,6 +949,7 @@ class VexConnectModal {
     r.dataset.autofocus = ''
     r.textContent = 'Try again'
     r.addEventListener('click', () => {
+      this.vc.disconnect()
       this.vc = this.makeVc()
       this.view = 'wallets'; this.selected = null; this.errMsg = ''
       this.render()
