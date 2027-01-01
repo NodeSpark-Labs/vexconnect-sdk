@@ -244,6 +244,61 @@ async function paired(extra) {
   console.log('PASS: v2 session_delete accepted only when sealed by the wallet')
 }
 
+// Model a browser socket that stops accepting frames as soon as close() runs.
+{
+  const { d, w } = await paired()
+  d.state.sent.length = 0
+  const socket = d.vc.ws
+  let closes = 0
+  socket.close = () => { socket.readyState = 2; closes++ }
+  d.vc.disconnect()
+  assert.equal(d.vc.currentSession, null)
+  assert.equal(d.vc.isConnected, false)
+  assert.equal(store.has('vexconnect:session'), false)
+  assert.equal(d.state.disconnected, 1)
+  for (let i = 0; i < 100 && !closes; i++) await new Promise(r => setTimeout(r, 5))
+  assert.equal(closes, 1)
+  assert.deepEqual(d.state.sent.map(m => m.type), ['session_delete'])
+  const [frame] = d.state.sent
+  assert.equal(frame.topic, d.sid)
+  assert.equal(frame.v, 2)
+  const body = JSON.parse(await decryptPayload(w.keys.d2w, frame.payload, aadV2(frame.type, d.sid)))
+  assert.deepEqual(Object.keys(body), ['seq'])
+  assert.ok(Number.isSafeInteger(body.seq))
+  d.vc.disconnect()
+  assert.equal(d.state.disconnected, 1)
+  console.log('PASS: disconnect sends one sealed session_delete before closing')
+}
+
+{
+  const { d } = await paired()
+  const socket = d.vc.ws
+  socket.send = () => { throw new Error('transport lost') }
+  socket.close = () => { socket.readyState = 3 }
+  d.vc.disconnect()
+  for (let i = 0; i < 100 && socket.readyState === 1; i++) await new Promise(r => setTimeout(r, 5))
+  assert.equal(socket.readyState, 3)
+  assert.equal(d.state.disconnected, 1)
+  assert.equal(d.vc.currentSession, null)
+  console.log('PASS: a failed final send still closes the socket')
+}
+
+{
+  const { d } = await paired()
+  let closes = 0
+  d.vc.ws.close = () => { closes++ }
+  let finish
+  d.vc.send = () => new Promise(resolve => { finish = resolve })
+  d.vc.disconnect()
+  assert.equal(closes, 0)
+  await new Promise(r => setTimeout(r, 2100))
+  assert.equal(closes, 1)
+  finish()
+  await Promise.resolve()
+  assert.equal(closes, 1)
+  console.log('PASS: a stalled final send has a bounded close and cannot close twice')
+}
+
 // 9. requireV2: legacy wallets are ignored; it needs an on-chain verifier.
 {
   assert.throws(() => new VexConnect({ dappName: 'T', dappUrl: 'https://d', requireV2: true }), /requireV2/)

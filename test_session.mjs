@@ -145,4 +145,21 @@ const msg = (o) => JSON.stringify(o)
   assert.equal(vc.sessionKey, null)
 }
 
+// A legacy wallet also needs the encrypted delete before the socket closes.
+{
+  const { vc, sid, dappPub } = pairing()
+  const w = wallet(dappPub)
+  const payload = await encryptPayload(w.key, JSON.stringify({ account: 'alice', publicKey: 'PUB_K1_x' }))
+  await vc.handleMsg(msg({ type: 'session_approve', topic: sid, payload, pub: w.pub }))
+  const events = []
+  vc.ws = {
+    readyState: WebSocket.OPEN,
+    send: raw => events.push(JSON.parse(raw).type),
+    close() { this.readyState = WebSocket.CLOSING; events.push('closed') },
+  }
+  vc.disconnect()
+  for (let i = 0; i < 100 && events.length < 2; i++) await new Promise(r => setTimeout(r, 5))
+  assert.deepEqual(events, ['session_delete', 'closed'])
+}
+
 console.log('test_session: all checks passed')
