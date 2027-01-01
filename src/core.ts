@@ -563,17 +563,16 @@ export class VexConnect {
   // ── Disconnect ────────────────────────────────────────────────────────────
 
   disconnect() {
+    if (this.pairingClosed) return
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
-    if (this.ws?.readyState === WebSocket.OPEN)
-      void this.send({ type: 'session_delete', topic: this.sid, payload: {} })
-    // Must clear session before the socket's own 'close' listener fires
-    // (asynchronously, after ws.close() below) - otherwise it sees a
-    // still-truthy session and treats this deliberate disconnect as an
-    // unexpected drop, kicking off a reconnect attempt right after we asked
-    // to disconnect.
+    // Seal the last frame using the current session, then detach immediately.
+    // Only the transport close waits for the send. Callers need not await disconnect().
+    const finalSend = this.ws?.readyState === WebSocket.OPEN && this.sessionKey
+      ? this.send({ type: 'session_delete', topic: this.sid, payload: {} })
+      : undefined
     this.session = null
     clearPersisted()
-    this.cleanup()
+    this.cleanup(finalSend)
     this.disconnectHandlers.forEach(fn => fn())
   }
 
@@ -585,11 +584,6 @@ export class VexConnect {
   // ── Private ───────────────────────────────────────────────────────────────
 
   private async send(msg: RelayMsg) {
-    // Capture the socket up front: cleanup() can null this.ws while the
-    // encryption below is still in flight (e.g. disconnect() fires this then
-    // immediately calls cleanup() without waiting). Re-check readyState via
-    // this local reference afterward instead of dereferencing this.ws again,
-    // which could crash on a socket that's since been torn down.
     const ws = this.ws
     if (ws?.readyState !== WebSocket.OPEN) return
     const wire: RelayWireMsg = { type: msg.type, topic: msg.topic }
@@ -606,6 +600,8 @@ export class VexConnect {
         wire.payload = await encryptPayload(this.sessionKey, JSON.stringify(msg.payload))
       }
     }
+    // Do not send an in-flight request after disconnect or on a replaced socket.
+    if (ws !== this.ws && msg.type !== 'session_delete') return
     if (ws.readyState !== WebSocket.OPEN) return
     ws.send(JSON.stringify(wire))
   }
@@ -654,6 +650,7 @@ export class VexConnect {
   }
 
   private async handleMsgSerial(raw: string): Promise<{ done: Promise<void> } | void> {
+    if (this.pairingClosed) return
     let wire: RelayWireMsg
     try { wire = JSON.parse(raw) } catch { return }
     if (!wire || typeof wire !== 'object' || typeof wire.type !== 'string') return
@@ -804,7 +801,7 @@ export class VexConnect {
   private async handleSessionV2(wire: RelayWireMsg) {
     if (!this.keysV2) return
     const payload = await this.openV2(wire, this.keysV2.w2d)
-    if (!payload) return
+    if (!payload || this.pairingClosed) return
     // Replay guard: every wallet message must carry a higher seq than the last one accepted.
     const seq = payload.seq as number
     if (seq <= this.lastRecvSeq) return
@@ -867,6 +864,7 @@ export class VexConnect {
 
     // Pairing answers count only while pairing (which also stops a replayed
     // approve from renewing a stored session).
+    if (this.pairingClosed) return
     if (type === 'session_approve' || type === 'session_reject') {
       if (!pairingKey || this.session) return
     }
@@ -942,11 +940,25 @@ export class VexConnect {
     this.keepaliveTimer = null
   }
 
-  private cleanup() {
+  private cleanup(finalSend?: Promise<void>) {
     this.pairingClosed = true
     this.stopKeepalive()
-    try { this.ws?.close() } catch { /* ignore */ }
+    const socket = this.ws
     this.ws = null
+    if (socket) {
+      let closed = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const close = () => {
+        if (closed) return
+        closed = true
+        clearTimeout(timer)
+        try { socket.close() } catch { /* already closed */ }
+      }
+      if (finalSend) {
+        timer = setTimeout(close, 2000)
+        void finalSend.then(close, close)
+      } else close()
+    }
     this.pending.forEach(({ reject }) => reject(new Error('VexConnect: session ended')))
     this.pending.clear()
   }
